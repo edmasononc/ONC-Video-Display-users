@@ -1,0 +1,8 @@
+onc
+imageio-ffmpeg
+RangeHTTPServer
+matplotlib 
+cartopy 
+xarray 
+netCDF4
+cartopy[ows]

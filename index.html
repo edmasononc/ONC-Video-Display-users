@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Ocean Observatory Live Feed</title>
+    <style>
+        body, html {
+            margin: 0; padding: 0;
+            width: 100%; height: 100%;
+            background-color: black;
+            overflow: hidden; 
+            font-family: 'Segoe UI', Arial, sans-serif;
+        }
+        
+        /* The master container that holds everything together */
+        #playerContainer {
+            position: relative;
+            width: 100%; height: 100%;
+        }
+
+        /* The Video layer */
+        video {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            object-fit: contain; 
+            z-index: 1;
+        }
+
+        /* Hides the native fullscreen button that breaks our layout */
+        video::-webkit-media-controls-fullscreen-button {
+            display: none;
+        }
+
+        /* --- THE WIDGET OVERLAYS --- */
+        
+        /* Top Right Logo */
+        #logoWidget {
+            position: absolute;
+            top: 40px; right: 40px;
+            width: 150px; 
+            z-index: 10;
+            pointer-events: none; 
+        }
+
+        /* Bottom Left Info Box */
+        #infoWidget {
+            position: absolute;
+            bottom: 60px; left: 50px;
+            background-color: rgba(0, 0, 0, 0.75); 
+            border-left: 5px solid #559cbe; 
+            padding: 20px 30px;
+            border-radius: 8px;
+            color: white;
+            z-index: 10;
+            pointer-events: none;
+            box-shadow: 0px 4px 15px rgba(0,0,0,0.5);
+        }
+
+        #observatoryName {
+            font-size: 28px;
+            font-weight: bold;
+            margin-bottom: 8px;
+            letter-spacing: 1px;
+        }
+
+        #liveClock {
+            font-size: 18px;
+            color: #E0E0E0; 
+        }
+
+        /* Custom Full Screen Button */
+        #fsButton {
+            position: absolute;
+            bottom: 60px; right: 50px;
+            background-color: rgba(0, 0, 0, 0.75);
+            color: white;
+            border: 1px solid #aaa;
+            padding: 12px 20px;
+            font-size: 18px;
+            border-radius: 5px;
+            cursor: pointer;
+            z-index: 10;
+            transition: opacity 0.5s ease, background-color 0.2s; 
+        }
+
+        #fsButton:hover {
+            background-color: rgba(50, 50, 50, 0.9);
+            border-color: white;
+        }
+
+        /* The class we apply when the mouse stops moving */
+        .idle-hide {
+            opacity: 0 !important;
+            pointer-events: none; 
+        }
+    </style>
+</head>
+<body>
+    
+    <div id="playerContainer">
+        
+        <video id="oceanVideo" autoplay muted playsinline controls>
+            <track id="metaTrack" label="Data" kind="metadata" default>
+        </video>
+
+        <img id="logoWidget" src="web_display/ONC_logo.png" alt="ONC Logo">
+        
+        <div id="infoWidget">
+            <div id="observatoryName">China Creek Observatory</div>
+            <div id="liveClock">Loading data...</div>
+        </div>
+
+        <button id="fsButton">⛶ Full Screen</button>
+
+    </div>
+
+    <script>
+        const video = document.getElementById('oceanVideo');
+        const track = document.getElementById('metaTrack');
+        const clockElement = document.getElementById('liveClock');
+        const container = document.getElementById('playerContainer');
+        const fsButton = document.getElementById('fsButton');
+
+        let currentSegmentStartEpoch = null;
+        let currentSegmentVideoTime = 0;
+
+        const timeFormatter = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'America/Vancouver',
+            month: 'short', day: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit',
+            timeZoneName: 'short'
+        });
+
+        // Event A: The video moves into a new 5-minute chunk
+        track.addEventListener('cuechange', function() {
+            let activeCues = this.track.activeCues;
+            if (activeCues && activeCues.length > 0) {
+                currentSegmentStartEpoch = parseInt(activeCues[0].text);
+                currentSegmentVideoTime = activeCues[0].startTime; 
+            }
+        });
+
+        // Event B: The video ticks forward
+        video.addEventListener('timeupdate', function() {
+            if (currentSegmentStartEpoch !== null) {
+                let elapsedSeconds = video.currentTime - currentSegmentVideoTime;
+                let realWorldTime = new Date(currentSegmentStartEpoch + (elapsedSeconds * 1000));
+                
+                let formattedStr = timeFormatter.format(realWorldTime);
+                clockElement.innerText = formattedStr.replace(/,/g, ' -').replace('-  ', '- ');
+            }
+        });
+
+        // --- THE PLAYLIST CHECKER & ERROR LOGGER ---
+        async function loadLatestVideo() {
+            try {
+                // Fetch the playlist text file (adding ?t= forces the browser not to cache it)
+                let response = await fetch('web_display/playlist.txt?t=' + new Date().getTime());
+                
+                if (response.ok) {
+                    let text = await response.text();
+                    let [videoFile, vttFile] = text.trim().split(',');
+
+                    let currentSrc = video.getAttribute('src');
+                    
+                    // If the Python script has generated a new file, update the source!
+                    if (!currentSrc || !currentSrc.includes(videoFile)) {
+                        video.src = `web_display/${videoFile}`;
+                        track.src = `web_display/${vttFile}`;
+                    }
+                    
+                    // Reset clock styling in case it recovered from a previous error
+                    clockElement.style.color = "#E0E0E0";
+                } else {
+                    throw new Error("Playlist file missing or unreadable.");
+                }
+            } catch (e) {
+                console.log("Could not check playlist: ", e);
+                // VISUAL ERROR LOGGING FOR STAFF
+                clockElement.innerText = "⚠️ ERROR: Data feed interrupted. Please check logs.";
+                clockElement.style.color = "#ff6b6b"; // Turns the text bright red
+            }
+            
+            // Catch playback errors (like the browser blocking autoplay)
+            video.play().catch(err => {
+                console.log("Playback failed: ", err);
+                clockElement.innerText = "⚠️ ERROR: Video playback failed. Wiggle mouse and click screen.";
+                clockElement.style.color = "#ff6b6b";
+            });
+        }
+
+        // Run this check exactly when the video finishes
+        video.addEventListener('ended', loadLatestVideo);
+        
+        // Also run it once immediately when the page first loads!
+        window.addEventListener('load', loadLatestVideo);
+        
+        // NEW: Check the playlist file every 60 seconds in the background
+        setInterval(loadLatestVideo, 60000); 
+        // ---------------------------------
+
+
+        // Event D: Button click logic for safe Full Screen
+        fsButton.addEventListener('click', function() {
+            if (!document.fullscreenElement) {
+                container.requestFullscreen().catch(err => {
+                    console.log(`Error attempting to enable fullscreen: ${err.message}`);
+                });
+                fsButton.innerText = "✖ Exit Full Screen";
+            } else {
+                document.exitFullscreen();
+                fsButton.innerText = "⛶ Full Screen";
+            }
+        });
+
+        // --- FADE BUTTON WHEN IDLE ---
+        let idleTimer;
+        function wakeUpUI() {
+            fsButton.classList.remove('idle-hide');
+            container.style.cursor = 'default'; 
+            
+            clearTimeout(idleTimer);
+            
+            idleTimer = setTimeout(() => {
+                if (document.fullscreenElement) {
+                    fsButton.classList.add('idle-hide');
+                    container.style.cursor = 'none'; 
+                }
+            }, 2500);
+        }
+
+        container.addEventListener('mousemove', wakeUpUI);
+        
+        document.addEventListener('fullscreenchange', () => {
+            if (!document.fullscreenElement) {
+                fsButton.innerText = "⛶ Full Screen";
+                fsButton.classList.remove('idle-hide');
+                container.style.cursor = 'default';
+                clearTimeout(idleTimer);
+            } else {
+                wakeUpUI(); 
+            }
+        });
+    </script>
+</body>
+</html>
