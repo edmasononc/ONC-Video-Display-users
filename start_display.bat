@@ -1,25 +1,56 @@
 @echo off
-:: Step 1: Navigate to your specific project folder
-cd /d "C:\Users\edwardmason\Documents\BMSCDisplay"
+:: ===================================================================
+::  BMSC Display - double-click to start the display.
+::  The first time (and after a software update) it installs what it
+::  needs, which takes a few minutes. After that it opens straight away.
+::  Your ONC API token goes in the .env file in this folder.
+:: ===================================================================
+setlocal
+title BMSC Display
+cd /d "%~dp0"
 
-:: Define the log file location
-set LOGFILE=web_display\00_diagnosticLog.txt
+set "VENV_PY=.venv\Scripts\python.exe"
+set "VENV_PYW=.venv\Scripts\pythonw.exe"
 
-:: Append startup milestones to the log
-echo -------------------------------------------------- >> %LOGFILE%
-echo [%date% %time%] SYSTEM BOOT: start_display.bat launched by staff >> %LOGFILE%
+if not exist "%VENV_PY%" goto :setup
+fc /b requirements.txt .venv\requirements.installed >nul 2>&1 || goto :setup
+goto :launch
 
-:: Step 2: Start the Python web server
-echo [%date% %time%] BAT: Starting local web server on port 8000... >> %LOGFILE%
-start /B python -m RangeHTTPServer 8000
+:setup
+echo.
+echo   Setting up the BMSC Display (first run or after an update).
+echo   This can take a few minutes. Please leave this window open...
+echo.
+if exist "%VENV_PY%" goto :install
+set "BASE_PY="
+where py >nul 2>&1 && set "BASE_PY=py -3"
+if not defined BASE_PY (
+    where python >nul 2>&1 && set "BASE_PY=python"
+)
+if not defined BASE_PY goto :nopython
+%BASE_PY% -m venv .venv
+if errorlevel 1 goto :failed
 
-:: Step 3: Wait 2 seconds to make sure the server is fully awake
-timeout /t 2 /nobreak > NUL
+:install
+"%VENV_PY%" -m pip install --disable-pip-version-check -r requirements.txt
+if errorlevel 1 goto :failed
+copy /y requirements.txt .venv\requirements.installed >nul
 
-:: Step 4: Open Chrome pointing to our local server
-echo [%date% %time%] BAT: Launching Chrome player... >> %LOGFILE%
-start chrome "http://localhost:8000"
+:launch
+start "" "%VENV_PYW%" "%~dp0launch.py"
+exit /b 0
 
-:: Step 5: Start the daily downloader silently in the background!
-echo [%date% %time%] BAT: Triggering background Python update script... >> %LOGFILE%
-start /B python update_video.py
+:nopython
+echo   Python 3 is not installed on this computer.
+echo   Install it from https://www.python.org/downloads/ then try again.
+echo.
+pause
+exit /b 1
+
+:failed
+echo.
+echo   Setup did not finish. Please take a photo of this window and
+echo   email it to Ed Mason.
+echo.
+pause
+exit /b 1

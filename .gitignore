@@ -1,26 +1,28 @@
-# Generated documentation and assets
-/Documentation/
-/map/
+# Private settings: holds the ONC API token. Never commit this.
+# (.env.example is the safe template that is committed.)
+.env
 
-web_display/video_*.mp4
-web_display/timestamps_*.vtt
+# Python environment created by start_display.bat
+.venv/
 
-# Runtime-generated logs and state files
+# Created while the display runs
+logs/
+work/
+web_display/media/
+web_display/map.png
+# Log location used by older versions
 web_display/00_diagnosticLog.txt
 
-# ONC API downloaded data
-web_display/*.json
+# Local-only documentation and assets
+/Documentation/
+/map/
 
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
-.Python
 *.egg-info/
 dist/
 build/
-
 
 # IDE
 .vscode/

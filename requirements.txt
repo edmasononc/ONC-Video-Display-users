@@ -1,8 +1,5 @@
-onc
-imageio-ffmpeg
-RangeHTTPServer
-matplotlib 
-cartopy 
-xarray 
-netCDF4
-cartopy[ows]
+onc==2.6.0
+imageio-ffmpeg==0.6.0
+rangehttpserver==1.4.0
+# Time-zone rules. BC changed its clock rules in 2026: older data is an hour off.
+tzdata>=2026.6

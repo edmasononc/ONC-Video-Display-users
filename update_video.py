@@ -1,195 +1,293 @@
-import os
-import glob
-import subprocess
+"""Downloads yesterday's observatory footage from ONC and stitches it into one looping video.
+
+launch.py runs this in the background every time the display is started. It can also
+be run on its own, e.g. from Task Scheduler:
+
+    .venv\\Scripts\\python.exe update_video.py           (skips if yesterday's video is already on screen)
+    .venv\\Scripts\\python.exe update_video.py --force   (downloads again anyway)
+    .venv\\Scripts\\python.exe update_video.py --test    (quick test: only 2 clips)
+
+The ONC API token is read from the .env file (see .env.example). TEST_MODE=yes in .env
+turns on test mode for every update, including ones started by the desktop shortcut.
+"""
+import argparse
 import concurrent.futures
-import imageio_ffmpeg
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-from onc import ONC
 
-# 1. TIME CALCULATIONS & LOGGING SETUP
-local_tz = ZoneInfo("America/Vancouver")
+import config
+from config import log_message
 
-def log_message(message):
-    """Appends a timestamped message to the plain text diagnostic log."""
-    log_file = "web_display/00_diagnosticLog.txt" 
-    current_time = datetime.now(local_tz).strftime("%Y-%m-%d %I:%M %p")
-    log_entry = f"[{current_time}] {message}\n"
-    
-    print(log_entry.strip()) # Print to the hidden console
-    
-    os.makedirs("web_display", exist_ok=True)
+MIN_CLIPS = 12            # fewer clips than this and we keep showing the current video
+TEST_CLIPS = 2            # test mode downloads only this many clips
+TEST_TAG = "_TEST"        # added to test-mode file names
+CLIP_SECONDS = 300       # each ONC archive clip is 5 minutes long
+DOWNLOAD_WORKERS = 12
+LOCK_FILE = os.path.join(config.WORK_DIR, "update.lock")
+CREATE_NO_WINDOW = 0x08000000
+CLIP_TIME_RE = re.compile(r"(\d{8}T\d{6})")
+
+
+# --- Run only one update at a time ----------------------------------------------
+def acquire_lock():
+    """Creates the lock file. Returns False if another update is still running."""
+    os.makedirs(config.WORK_DIR, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                with open(LOCK_FILE) as f:
+                    owner = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                owner = 0
+            if config.pid_alive(owner):
+                return False
+            # Left behind by an update that was stopped part-way: take it over.
+            try:
+                os.remove(LOCK_FILE)
+            except OSError:
+                return False
+            continue
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return True
+    return False
+
+
+def release_lock():
     try:
-        with open(log_file, "a") as f:
-            f.write(log_entry)
-    except Exception as e:
-        print(f"Could not write to log file: {e}")
+        os.remove(LOCK_FILE)
+    except OSError:
+        pass
 
-# Start the daily log trail
-log_message("--------------------------------------------------")
-log_message("STARTING DAILY VIDEO UPDATE PROCESS")
 
-# 2. CONNECT TO ONC
-try:
-    log_message("Step 1: Connecting to ONC API...")
-    onc = ONC("YOUR_TOKEN_HERE", outPath="web_display")
-except Exception as e:
-    log_message(f"ERROR: Could not connect to ONC API. Details: {e}. Please email Edward if this persists.")
-    exit()
+# --- Helpers ----------------------------------------------------------------------
+def yesterday_window():
+    """Start/end of the previous local day, as ONC-format UTC strings, plus a YYYYMMDD label."""
+    now_local = datetime.now(config.LOCAL_TZ)
+    start = (now_local - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1) - timedelta(seconds=1)
+    fmt = "%Y-%m-%dT%H:%M:%S.000Z"
+    return (
+        start.astimezone(timezone.utc).strftime(fmt),
+        end.astimezone(timezone.utc).strftime(fmt),
+        start.strftime("%Y%m%d"),
+    )
 
-# 3. DATE SETUP (Previous Local Day)
-now_local = datetime.now(local_tz)
-yesterday_local = now_local - timedelta(days=1)
 
-start_of_yesterday = yesterday_local.replace(hour=0, minute=0, second=0, microsecond=0)
-end_of_yesterday = start_of_yesterday + timedelta(days=1) - timedelta(seconds=1)
-
-start_utc = start_of_yesterday.astimezone(timezone.utc)
-end_utc = end_of_yesterday.astimezone(timezone.utc)
-
-date_from_str = start_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-date_to_str = end_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-date_label = start_of_yesterday.strftime("%Y%m%d")
-
-lCode = "CCIP"
-
-params = {
-    "locationCode": lCode,
-    "deviceCategoryCode": "VIDEOCAM",
-    "extension": "mp4",
-    "dateFrom": date_from_str,
-    "dateTo": date_to_str
-}
-
-def download_single_file(filename):
-    """Worker function to download a single file"""
+def read_playlist():
+    """Returns (video_name, vtt_name) from the playlist, or (None, None)."""
     try:
-        onc.downloadArchivefile(filename)
-        return filename
-    except Exception:
-        # We don't log this to the text file to prevent spamming it during a major outage.
-        # We catch the missing files cleanly in Step 4 anyway!
+        with open(config.PLAYLIST_FILE, encoding="utf-8") as f:
+            parts = f.read().strip().split(",")
+        if len(parts) == 2:
+            return parts[0], parts[1]
+    except OSError:
+        pass
+    return None, None
+
+
+def already_current(date_label):
+    """True if yesterday's full video is already on display (a test-mode video doesn't count)."""
+    video, _ = read_playlist()
+    return bool(video) and video.startswith(f"video_{date_label}_") and TEST_TAG not in video \
+        and os.path.exists(os.path.join(config.MEDIA_DIR, video))
+
+
+def clip_start_time(path):
+    """UTC start time from an ONC clip name such as CAMERA_20261120T000000.000Z.mp4."""
+    match = CLIP_TIME_RE.search(os.path.basename(path))
+    if not match:
         return None
+    return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+
 
 def format_vtt_time(seconds):
-    """Formats seconds into VTT timestamp format (HH:MM:SS.000)"""
-    td = timedelta(seconds=seconds)
-    hours, remainder = divmod(td.seconds, 3600)
+    hours, remainder = divmod(int(seconds), 3600)
     minutes, secs = divmod(remainder, 60)
-    return f"{int(hours):02}:{int(minutes):02}:{int(secs):02}.000"
+    return f"{hours:02}:{minutes:02}:{secs:02}.000"
 
-try:
-    # 4. GET THE LIST OF ARCHIVED FILES
-    log_message(f"Step 2: Fetching list of available videos from {date_from_str} to {date_to_str} UTC...")
-    api_response = onc.getArchivefile(params)
-    filenames = api_response.get('files', [])
-    
-    # === TESTING OVERRIDE ===
-    # This slices the list so it only contains 1 file (1 hour's worth).
-    # Delete or comment out this line when you are ready for the full 24 hours!
-    #filenames = filenames[:1]
-    # ========================
-    
-    if not filenames:
-        log_message("WARNING: No new files found for yesterday on the server. Display will loop existing video.")
-    else:
-        # 5. PARALLEL DOWNLOAD (12 workers)
-        log_message(f"Step 3: Found {len(filenames)} files on server. Starting background downloads...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-            executor.map(download_single_file, filenames)
-            
-        # 6. GATHER AND SORT FILES
-        log_message("Step 4: Downloads complete. Validating files...")
-        downloaded_files = [f for f in glob.glob("web_display/*.mp4") if "video_" not in f]
-        downloaded_files.sort()
-        
-        # === REDUNDANCY CHECK ===
-        # If less than 12 videos are archived in a given 24 hour window, no new video file will be generated. 
-        # This prevents the display from breaking due to a partial download or an ONC outage. 
-        # The display will simply continue looping the current video until the next update cycle 
-        # (which runs when the bat file is started).
-        if len(downloaded_files) < 12:
-            log_message(f"WARNING: Only {len(downloaded_files)} of expected files successfully downloaded. Minimum threshold not met.")
-            log_message("Aborting update. Display will continue to loop the current video.")
-            
-            for video in downloaded_files:
-                os.remove(video)
-            exit() 
-        # ========================
-        
-        # 7. GENERATE WEBVTT & FFMPEG LIST
-        log_message("Step 5: File count verified. Generating dynamic subtitles (WebVTT)...")
-        unique_id = datetime.now(local_tz).strftime("%H%M%S")
-        
-        final_video_name = f"video_{date_label}_{unique_id}.mp4"
-        final_vtt_name = f"timestamps_{date_label}_{unique_id}.vtt"
-        
-        vtt_temp_path = "web_display/temp_timestamps.vtt"
-        list_file_path = "web_display/ffmpeg_list.txt"
-        
-        current_video_seconds = 0
-        
-        with open(vtt_temp_path, "w") as vtt, open(list_file_path, "w") as f_list:
-            vtt.write("WEBVTT\n\n") 
-            
-            for video in downloaded_files:
-                filename = os.path.basename(video)
-                f_list.write(f"file '{filename}'\n")
-                
+
+def write_text_atomic(path, text):
+    """Writes a file so the web page never sees it half-written."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def remove_old_media(keep):
+    """Deletes old stitched videos/subtitles, keeping the names in `keep`."""
+    for pattern in ("video_*.mp4", "timestamps_*.vtt"):
+        for path in glob.glob(os.path.join(config.MEDIA_DIR, pattern)):
+            if os.path.basename(path) not in keep:
                 try:
-                    time_string = filename.split('_')[1].split('.')[0]
-                    utc_time = datetime.strptime(time_string, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
-                    epoch_ms = int(utc_time.timestamp() * 1000)
-                    
-                    start_vtt = format_vtt_time(current_video_seconds)
-                    end_vtt = format_vtt_time(current_video_seconds + 300)
-                    
-                    vtt.write(f"{start_vtt} --> {end_vtt}\n")
-                    vtt.write(f"{epoch_ms}\n\n")
-                    
-                    current_video_seconds += 300
-                except Exception as e:
-                    log_message(f"WARNING: Could not parse timestamp for {filename}. Error: {e}")
+                    os.remove(path)
+                except OSError:
+                    pass  # still being played; it will be removed next time
 
-        # 8. STITCH VIDEOS FAST
-        log_message("Step 6: Stitching videos together via FFmpeg (this may take a few minutes)...")
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        output_file = "latest_video_temp.mp4"
-        
-        ffmpeg_cmd = [
-            ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", 
-            "-i", "ffmpeg_list.txt", "-c", "copy", output_file
+
+# --- The update -----------------------------------------------------------------------
+def run_update(force, test):
+    token = config.get_token()
+    if not token:
+        log_message("ERROR: No ONC API token set. Open the .env file in the BMSCDisplay folder "
+                    "and paste your token after ONC_TOKEN=")
+        return 1
+
+    date_from, date_to, date_label = yesterday_window()
+    if not force and not test and already_current(date_label):
+        log_message(f"Video for {date_label} is already on display. Nothing to download.")
+        return 0
+
+    log_message("--------------------------------------------------")
+    log_message("STARTING DAILY VIDEO UPDATE PROCESS")
+    if test:
+        log_message(f"TEST MODE: only {TEST_CLIPS} clips will be downloaded "
+                    "(turn off by removing TEST_MODE from .env).")
+
+    # A fresh, empty download folder each run, so leftovers from a failed run
+    # (or anything else) never end up stitched into the video.
+    shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
+    os.makedirs(config.DOWNLOAD_DIR, exist_ok=True)
+    os.makedirs(config.MEDIA_DIR, exist_ok=True)
+
+    log_message("Step 1: Connecting to ONC API...")
+    try:
+        from onc import ONC
+        onc = ONC(token, outPath=config.DOWNLOAD_DIR)
+    except Exception as e:
+        log_message(f"ERROR: Could not connect to ONC API. Details: {e}. "
+                    f"Please email {config.SUPPORT_CONTACT} if this persists.")
+        return 1
+
+    log_message(f"Step 2: Fetching list of available videos from {date_from} to {date_to} UTC...")
+    params = {
+        "locationCode": config.get_location_code(),
+        "deviceCategoryCode": "VIDEOCAM",
+        "extension": "mp4",
+        "dateFrom": date_from,
+        "dateTo": date_to,
+    }
+    filenames = onc.getArchivefile(params).get("files", [])
+    if not filenames:
+        log_message("WARNING: No new files found for yesterday on the server. "
+                    "Display will loop existing video.")
+        return 0
+
+    log_message(f"Step 3: Found {len(filenames)} files on server. Starting background downloads...")
+    if test:
+        filenames = sorted(filenames)[:TEST_CLIPS]
+    min_clips = TEST_CLIPS if test else MIN_CLIPS
+
+    def download(name):
+        try:
+            onc.downloadArchivefile(name, overwrite=True)
+        except Exception:
+            pass  # missing files are caught by the count check below
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+        list(pool.map(download, filenames))
+
+    log_message("Step 4: Downloads complete. Validating files...")
+    clips = []
+    for path in glob.glob(os.path.join(config.DOWNLOAD_DIR, "**", "*.mp4"), recursive=True):
+        start = clip_start_time(path)
+        if start is None:
+            log_message(f"WARNING: Could not read a timestamp from {os.path.basename(path)}; skipping it.")
+            continue
+        clips.append((start, path))
+    clips.sort()
+
+    if len(clips) < min_clips:
+        log_message(f"WARNING: Only {len(clips)} of expected files successfully downloaded. "
+                    "Minimum threshold not met.")
+        log_message("Aborting update. Display will continue to loop the current video.")
+        shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
+        return 0
+
+    log_message("Step 5: File count verified. Generating dynamic subtitles (WebVTT)...")
+    unique_id = datetime.now(config.LOCAL_TZ).strftime("%H%M%S")
+    tag = TEST_TAG if test else ""
+    final_video = f"video_{date_label}_{unique_id}{tag}.mp4"
+    final_vtt = f"timestamps_{date_label}_{unique_id}{tag}.vtt"
+
+    vtt_lines = ["WEBVTT", ""]
+    concat_lines = []
+    for i, (start, path) in enumerate(clips):
+        concat_path = path.replace("\\", "/").replace("'", "'\\''")
+        concat_lines.append(f"file '{concat_path}'")
+        vtt_lines += [
+            f"{format_vtt_time(i * CLIP_SECONDS)} --> {format_vtt_time((i + 1) * CLIP_SECONDS)}",
+            str(int(start.timestamp() * 1000)),
+            "",
         ]
-        subprocess.run(ffmpeg_cmd, cwd="web_display", check=True)
-        
-        # 9. RENAME, UPDATE POINTER, AND CLEANUP
-        log_message("Step 7: Video stitched successfully. Finalizing files and cleaning up hard drive...")
-        os.replace(f"web_display/{output_file}", f"web_display/{final_video_name}")
-        os.replace(vtt_temp_path, f"web_display/{final_vtt_name}")
-        
-        with open("web_display/playlist.txt", "w") as playlist:
-            playlist.write(f"{final_video_name},{final_vtt_name}")
-            
-        for video in downloaded_files:
-            os.remove(video)
-        os.remove(list_file_path)
-        
-        for old_video in glob.glob("web_display/video_*.mp4"):
-            if final_video_name not in old_video:
-                try: 
-                    os.remove(old_video)
-                except Exception: 
-                    pass 
-                
-        for old_vtt in glob.glob("web_display/timestamps_*.vtt"):
-            if final_vtt_name not in old_vtt:
-                try: 
-                    os.remove(old_vtt)
-                except Exception: 
-                    pass
-        
-        # Log final success!
-        log_message(f"SUCCESS: {len(downloaded_files)} videos downloaded and will be seamlessly added to the display at the end of the current video loop!")
 
-except Exception as e:
-    log_message(f"ERROR: Process crashed unexpectedly. Details: {e}. Please email Ed Mason (edwardmason@oceannetworks.ca) with this message.")
+    list_file = os.path.join(config.WORK_DIR, "ffmpeg_list.txt")
+    stitched = os.path.join(config.WORK_DIR, "stitched.mp4")
+    with open(list_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(concat_lines) + "\n")
+
+    log_message("Step 6: Stitching videos together via FFmpeg (this may take a few minutes)...")
+    import imageio_ffmpeg
+    result = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", stitched],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if result.returncode != 0:
+        details = " | ".join(result.stderr.strip().splitlines()[-3:])
+        log_message(f"ERROR: FFmpeg could not stitch the videos. Details: {details}. "
+                    "Display will continue to loop the current video.")
+        return 1
+
+    log_message("Step 7: Video stitched successfully. Finalizing files and cleaning up hard drive...")
+    previous_video, previous_vtt = read_playlist()
+    os.replace(stitched, os.path.join(config.MEDIA_DIR, final_video))
+    write_text_atomic(os.path.join(config.MEDIA_DIR, final_vtt), "\n".join(vtt_lines))
+    write_text_atomic(config.PLAYLIST_FILE, f"{final_video},{final_vtt}")
+
+    # Keep the previous video for now: the browser may still be playing it.
+    remove_old_media(keep={final_video, final_vtt, previous_video, previous_vtt})
+    shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
+    try:
+        os.remove(list_file)
+    except OSError:
+        pass
+
+    log_message(f"SUCCESS: {len(clips)} videos downloaded and will be added to the display "
+                "within a minute.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--force", action="store_true",
+                        help="download again even if yesterday's video is already on display")
+    parser.add_argument("--test", action="store_true",
+                        help=f"quick test: download only {TEST_CLIPS} clips")
+    args = parser.parse_args()
+
+    os.chdir(config.ROOT)
+    if not acquire_lock():
+        log_message("Another video update is already running. Skipping this one.")
+        return 0
+    try:
+        return run_update(args.force, args.test or config.is_test_mode())
+    except Exception as e:
+        log_message(f"ERROR: Process crashed unexpectedly. Details: {e}. "
+                    f"Please email {config.SUPPORT_CONTACT} with this message.")
+        return 1
+    finally:
+        release_lock()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

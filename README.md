@@ -1,73 +1,94 @@
 # BMSC China Creek Observatory Display
 
-A self-updating kiosk display system for the **Bamfield Marine Sciences Centre (BMSC)** visitor centre. It automatically downloads the previous day's underwater footage from the [Ocean Networks Canada (ONC)](https://www.oceannetworks.ca/) China Creek Observatory, stitches it into a seamless loop, and displays it in a browser-based dashboard on the centre's TV.
+A lobby display for the **Bamfield Marine Sciences Centre (BMSC)** visitor centre. It downloads the previous day's underwater footage from the [Ocean Networks Canada (ONC)](https://www.oceannetworks.ca/) China Creek Observatory, stitches it into one loop, and plays it on the TV.
 
 ---
 
-## How It Works
+## 🔑 Where your ONC API token goes
 
-Each day the system:
-1. Connects to the ONC API and retrieves up to 24 five-minute video clips from the China Creek Observatory (Alberni Inlet) for the previous day.
-2. Downloads all available clips in parallel and stitches them into a single master `.mp4` using FFmpeg.
-3. Generates a WebVTT subtitle file that maps playback time back to real-world local timestamps.
-4. Updates `web_display/playlist.txt` with the new filename so the browser picks it up on the next loop — no page refresh needed.
-
----
-
-## Prerequisites
-
-- **Python 3.10+** (tested on 3.13)
-- **Google Chrome**
-- An active **ONC API token** — request one at [data.oceannetworks.ca](https://data.oceannetworks.ca)
-
-Install Python dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
----
-
-## Configuration
-
-Open `update_video.py` and replace the placeholder token on the ONC connection line:
-
-```python
-onc = ONC("YOUR_TOKEN_HERE", outPath="web_display")
-```
-
-The token is the only value that needs to be changed before first use.
-
----
-
-## File Structure
+**In the `.env` file in this folder, on the `ONC_TOKEN=` line.** Nowhere else.
 
 ```
-BMSCDisplay/
-├── index.html              # Browser dashboard (video player + overlays)
-├── update_video.py         # Background downloader / stitcher
-├── start_display.bat       # Staff launcher — double-click to run
-├── requirements.txt        # Python dependencies
-└── web_display/
-    ├── ONC_logo.png        # Logo shown on the overlay (add manually)
-    ├── playlist.txt        # Tracks the current video filename
-    ├── 00_diagnosticLog.txt # Runtime log (auto-created)
-    └── *.mp4 / *.vtt       # Generated video and subtitle files
+ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 ```
 
-> `Documentation/` and `map/` are excluded from version control (see `.gitignore`).
+- You don't have to create the file yourself: the first time you start the display, it copies `.env.example` to `.env`, opens it in Notepad and tells you what to do.
+- To change the token later, open `.env` with Notepad, edit the line, save.
+- Find your token at [data.oceannetworks.ca](https://data.oceannetworks.ca): **Profile → Web Services API**.
+- `.env` is listed in `.gitignore`, so the token is never committed. Only the template `.env.example` is in git.
 
 ---
 
-## Daily Operation
+## First-time setup (once per computer)
 
-1. Turn on the TV and computer.
-2. Double-click **`start_display.bat`**.
-   - Starts a local web server on port 8000.
-   - Opens Chrome pointing to `http://localhost:8000`.
-   - Silently triggers `update_video.py` in the background.
-3. The display immediately loops the video downloaded the previous day.
-4. The background script downloads today's footage (~10–15 minutes). On the next loop, the display switches to the new video automatically.
+1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/) (tested on 3.13) and **Google Chrome**. Microsoft Edge is used if Chrome isn't installed.
+2. Put this folder anywhere, e.g. `Documents\BMSCDisplay`.
+3. Double-click **`create_desktop_shortcuts.bat`**. This adds **Start BMSC Display** and **Stop BMSC Display** to the desktop.
+4. Double-click **Start BMSC Display**. The first run installs what it needs into a `.venv` folder (a few minutes), then asks for your ONC token as described above.
+
+---
+
+## Daily use (staff)
+
+| To… | Do this |
+|---|---|
+| Start the display | Double-click **Start BMSC Display** on the desktop |
+| Go full screen | Click **⛶ Full Screen** (bottom right). It fades away when the mouse is still |
+| Leave full screen | Move the mouse and click **✖ Exit Full Screen**, or press **Esc** |
+| Close the video window | Close the browser window as usual |
+| Stop everything | Double-click **Stop BMSC Display** |
+| Something looks wrong | Double-click **Start BMSC Display** again. It won't start a second copy: it re-opens the screen and checks for new footage |
+
+On start, the display immediately plays the last downloaded video. Yesterday's footage downloads in the background and the screen switches to it within a minute of it being ready. A full day is about 24 clips of ~300 MB each (~7.5 GB), so this can take up to an hour depending on the internet connection.
+
+---
+
+## How it works
+
+| File | What it does |
+|---|---|
+| `start_display.bat` | What the desktop shortcut runs. Sets up `.venv` on first run, then starts `launch.py` with no console window |
+| `stop_display.bat` | Stops the browser, web server and any download in progress |
+| `launch.py` | Checks the token, starts a web server only this computer can reach (`127.0.0.1:8000`), opens the display in a maximized browser window, starts the updater |
+| `update_video.py` | Downloads yesterday's clips, stitches them with FFmpeg, writes the subtitle (timestamp) file and updates the playlist. Skips if yesterday's video is already showing |
+| `config.py` | Folder locations, reading `.env`, logging |
+| `web_display/` | Everything the browser sees: `index.html`, logo, placeholder video |
+
+The web server only serves the `web_display/` folder, so `.env` and the code can't be read from the browser.
+
+### Folders created while running (not in git)
+
+```
+.env                    your settings and token
+.venv/                  Python packages (made by start_display.bat)
+logs/display_log.txt    what happened and when: check here first
+web_display/media/      the current video, subtitles and playlist.txt
+work/                   temporary downloads, lock file, browser profile
+```
+
+To run an update by hand, or from Task Scheduler for a nightly refresh:
+
+```
+.venv\Scripts\python.exe update_video.py           (skips if already up to date)
+.venv\Scripts\python.exe update_video.py --force   (downloads again anyway)
+.venv\Scripts\python.exe update_video.py --test    (quick test: only 2 clips, ~5 minutes)
+```
+
+To make every update a 2-clip test (including ones started from the desktop shortcut), add `TEST_MODE=yes` to `.env`. Remove the line to go back to full days. Test videos are tagged `_TEST`, so the next normal run always replaces them with a full day.
+
+---
+
+## Updating the software
+
+All machine-specific settings and generated files are ignored by git, so updating never conflicts with them:
+
+```
+git pull
+```
+
+Then double-click **Start BMSC Display**. If `requirements.txt` changed, the packages are reinstalled automatically.
+
+Releases are tagged (`v1.0.0`, `v1.1.0`, …). To put a computer on a specific release: `git checkout v1.1.0`.
 
 ---
 
@@ -75,12 +96,13 @@ BMSCDisplay/
 
 | Symptom | Check |
 |---|---|
-| Black screen on launch | Ensure `web_display/playlist.txt` names a valid `.mp4` file in `web_display/` |
-| No new video today | Review `web_display/00_diagnosticLog.txt` for API or download errors |
-| Timestamps wrong | Verify the system clock and that the `America/Vancouver` timezone is correct |
-| Script exits immediately | Confirm your ONC token is valid and the `onc` package is installed |
+| Placeholder video keeps playing | `logs/display_log.txt`. A `401 Unauthorized` line means the token in `.env` is wrong or missing |
+| Red text: "Display stopped" | The web server isn't running. Double-click **Start BMSC Display** |
+| "Another program is using port 8000" | Restart the computer, or change `DISPLAY_PORT` in `.env` |
+| Timestamps wrong | Check the computer's clock and time zone |
+| Setup window shows an error | Python missing or no internet during first run. Run `start_display.bat` again |
 
-Full system documentation is in `Documentation/BMSC_Display_Documentation.txt`.
+The map generator in `map/` needs extra packages: `pip install -r requirements-map.txt`.
 
 ---
 

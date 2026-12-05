@@ -104,7 +104,7 @@
             <track id="metaTrack" label="Data" kind="metadata" default>
         </video>
 
-        <img id="logoWidget" src="web_display/ONC_logo.png" alt="ONC Logo">
+        <img id="logoWidget" src="ONC_logo.png" alt="ONC Logo">
         
         <div id="infoWidget">
             <div id="observatoryName">China Creek Observatory</div>
@@ -152,33 +152,37 @@
             }
         });
 
+        // Shown until the first video has been downloaded
+        const PLACEHOLDER = { video: 'Placeholder.mp4', vtt: 'Placeholder.vtt' };
+
         // --- THE PLAYLIST CHECKER & ERROR LOGGER ---
         async function loadLatestVideo() {
             try {
                 // Fetch the playlist text file (adding ?t= forces the browser not to cache it)
-                let response = await fetch('web_display/playlist.txt?t=' + new Date().getTime());
-                
-                if (response.ok) {
-                    let text = await response.text();
-                    let [videoFile, vttFile] = text.trim().split(',');
+                let response = await fetch('media/playlist.txt?t=' + new Date().getTime());
+                let next = PLACEHOLDER;
 
-                    let currentSrc = video.getAttribute('src');
-                    
-                    // If the Python script has generated a new file, update the source!
-                    if (!currentSrc || !currentSrc.includes(videoFile)) {
-                        video.src = `web_display/${videoFile}`;
-                        track.src = `web_display/${vttFile}`;
+                if (response.ok) {
+                    let [videoFile, vttFile] = (await response.text()).trim().split(',');
+                    if (videoFile && vttFile) {
+                        next = { video: `media/${videoFile}`, vtt: `media/${vttFile}` };
                     }
-                    
-                    // Reset clock styling in case it recovered from a previous error
-                    clockElement.style.color = "#E0E0E0";
-                } else {
-                    throw new Error("Playlist file missing or unreadable.");
+                } else if (response.status !== 404) {
+                    throw new Error("Playlist file unreadable (HTTP " + response.status + ").");
                 }
+
+                // If the Python script has generated a new file, update the source!
+                if (video.getAttribute('src') !== next.video) {
+                    video.src = next.video;
+                    track.src = next.vtt;
+                }
+
+                // Reset clock styling in case it recovered from a previous error
+                clockElement.style.color = "#E0E0E0";
             } catch (e) {
                 console.log("Could not check playlist: ", e);
                 // VISUAL ERROR LOGGING FOR STAFF
-                clockElement.innerText = "⚠️ ERROR: Data feed interrupted. Please check logs.";
+                clockElement.innerText = "⚠️ ERROR: Display stopped. Double-click 'Start BMSC Display' on the desktop.";
                 clockElement.style.color = "#ff6b6b"; // Turns the text bright red
             }
             

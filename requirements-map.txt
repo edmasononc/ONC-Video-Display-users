@@ -1,0 +1,5 @@
+# Only needed for map/generate_map.py, not for the display itself.
+matplotlib==3.10.8
+cartopy[ows]==0.25.0
+xarray==2026.4.0
+netCDF4==1.7.4
