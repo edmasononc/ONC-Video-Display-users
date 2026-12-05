@@ -14,7 +14,7 @@ web_display/00_diagnosticLog.txt
 
 # Local-only documentation and assets
 /Documentation/
-/map/
+
 
 # Python
 __pycache__/
