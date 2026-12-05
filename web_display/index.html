@@ -69,6 +69,83 @@
             color: #E0E0E0; 
         }
 
+        /* Top Left Map */
+        #mapWidget {
+            position: absolute;
+            top: 40px; left: 50px;
+            width: clamp(200px, min(17vw, 42vh), 380px);
+            background-color: rgba(0, 0, 0, 0.75);
+            border-left: 5px solid #559cbe;
+            padding: 12px;
+            border-radius: 8px;
+            color: white;
+            z-index: 10;
+            pointer-events: none;
+            box-shadow: 0px 4px 15px rgba(0,0,0,0.5);
+            display: none; /* shown once map.json has loaded */
+        }
+
+        #mapFrame {
+            position: relative;
+            line-height: 0;
+        }
+
+        #mapImage {
+            display: block;
+            width: 100%; height: auto;
+            border-radius: 4px;
+        }
+
+        .mapMarker {
+            position: absolute;
+            width: 0; height: 0;
+        }
+
+        .mapDot {
+            position: absolute;
+            left: -8px; top: -8px;
+            width: 16px; height: 16px;
+            box-sizing: border-box;
+            border: 2px solid white;
+            border-radius: 50%;
+            box-shadow: 0 0 6px rgba(0,0,0,0.8);
+        }
+
+        .mapMarker.here .mapDot { background-color: #ffb347; }
+        .mapMarker.observatory .mapDot { background-color: #ff6b6b; }
+
+        /* Pulsing ring around BMSC */
+        .mapMarker.here .mapDot::after {
+            content: '';
+            position: absolute;
+            inset: -2px;
+            border: 2px solid #ffb347;
+            border-radius: 50%;
+            animation: mapPulse 2.2s ease-out infinite;
+        }
+
+        @keyframes mapPulse {
+            from { transform: scale(1); opacity: 0.9; }
+            to   { transform: scale(3.2); opacity: 0; }
+        }
+
+        .mapLabel {
+            position: absolute;
+            top: 0;
+            transform: translateY(-50%);
+            white-space: nowrap;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 1.2;
+            padding: 3px 8px;
+            border-radius: 4px;
+            background-color: rgba(0, 0, 0, 0.7);
+        }
+
+        .mapLabel.right { left: 15px; }
+        .mapLabel.left { right: 15px; }
+        .mapLabel.below { top: 13px; left: 0; transform: translateX(-50%); }
+
         /* Custom Full Screen Button */
         #fsButton {
             position: absolute;
@@ -105,9 +182,15 @@
         </video>
 
         <img id="logoWidget" src="ONC_logo.png" alt="ONC Logo">
+
+        <div id="mapWidget">
+            <div id="mapFrame">
+                <img id="mapImage" src="map.png" alt="Map of Barkley Sound and Alberni Inlet">
+            </div>
+        </div>
         
         <div id="infoWidget">
-            <div id="observatoryName">China Creek Observatory</div>
+            <div id="observatoryName">&nbsp;</div>
             <div id="liveClock">Loading data...</div>
         </div>
 
@@ -155,17 +238,35 @@
         // Shown until the first video has been downloaded
         const PLACEHOLDER = { video: 'Placeholder.mp4', vtt: 'Placeholder.vtt' };
 
+        // Which observatory to show: ?obs=china_creek or ?obs=folger_pinnacle (set by launch.py).
+        // Names and codes are in observatories.json.
+        const obsId = new URLSearchParams(window.location.search).get('obs') || 'china_creek';
+
+        async function loadObservatoryName() {
+            let name = 'Ocean Observatory';
+            try {
+                let response = await fetch('observatories.json');
+                let info = (await response.json()).observatories[obsId];
+                if (info) name = info.name;
+            } catch (e) {
+                console.log("Could not read observatories.json: ", e);
+            }
+            document.getElementById('observatoryName').textContent = name;
+            document.title = name;
+        }
+        window.addEventListener('load', loadObservatoryName);
+
         // --- THE PLAYLIST CHECKER & ERROR LOGGER ---
         async function loadLatestVideo() {
             try {
                 // Fetch the playlist text file (adding ?t= forces the browser not to cache it)
-                let response = await fetch('media/playlist.txt?t=' + new Date().getTime());
+                let response = await fetch(`media/${obsId}/playlist.txt?t=` + new Date().getTime());
                 let next = PLACEHOLDER;
 
                 if (response.ok) {
                     let [videoFile, vttFile] = (await response.text()).trim().split(',');
                     if (videoFile && vttFile) {
-                        next = { video: `media/${videoFile}`, vtt: `media/${vttFile}` };
+                        next = { video: `media/${obsId}/${videoFile}`, vtt: `media/${obsId}/${vttFile}` };
                     }
                 } else if (response.status !== 404) {
                     throw new Error("Playlist file unreadable (HTTP " + response.status + ").");
@@ -182,7 +283,7 @@
             } catch (e) {
                 console.log("Could not check playlist: ", e);
                 // VISUAL ERROR LOGGING FOR STAFF
-                clockElement.innerText = "⚠️ ERROR: Display stopped. Double-click 'Start BMSC Display' on the desktop.";
+                clockElement.innerText = "⚠️ ERROR: Display stopped. Double-click a start shortcut on the desktop.";
                 clockElement.style.color = "#ff6b6b"; // Turns the text bright red
             }
             
@@ -202,6 +303,42 @@
         
         // NEW: Check the playlist file every 60 seconds in the background
         setInterval(loadLatestVideo, 60000); 
+        // ---------------------------------
+
+
+        // --- THE MAP ---
+        // map.png and map.json are made by map/generate_map.py. The markers are placed
+        // here so they stay sharp and the BMSC dot can pulse.
+        async function loadMap() {
+            try {
+                let response = await fetch('map.json');
+                if (!response.ok) return; // no map: leave the widget hidden
+                let map = await response.json();
+                let frame = document.getElementById('mapFrame');
+
+                // BMSC plus the observatory being shown
+                for (let place of map.places.filter(p => p.id === 'here' || p.id === obsId)) {
+                    let marker = document.createElement('div');
+                    marker.className = `mapMarker ${place.id === 'here' ? 'here' : 'observatory'}`;
+                    marker.style.left = (place.x * 100) + '%';
+                    marker.style.top = (place.y * 100) + '%';
+
+                    let dot = document.createElement('div');
+                    dot.className = 'mapDot';
+                    let label = document.createElement('div');
+                    label.className = `mapLabel ${place.labelSide}`;
+                    label.textContent = place.label;
+
+                    marker.append(dot, label);
+                    frame.appendChild(marker);
+                }
+
+                document.getElementById('mapWidget').style.display = 'block';
+            } catch (e) {
+                console.log("Map not available: ", e);
+            }
+        }
+        window.addEventListener('load', loadMap);
         // ---------------------------------
 
 

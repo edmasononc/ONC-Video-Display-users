@@ -4,8 +4,10 @@ Your ONC API token lives in the .env file next to this script, not in the code.
 start_display.bat creates .env from .env.example and opens it for you the first time.
 """
 import ctypes
+import json
 import os
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 # --- Folder layout -----------------------------------------------------------
@@ -16,12 +18,11 @@ ENV_EXAMPLE_FILE = os.path.join(ROOT, ".env.example")
 
 # Everything under web_display/ is served to the browser. Nothing secret goes here.
 WEB_ROOT = os.path.join(ROOT, "web_display")
+OBSERVATORIES_FILE = os.path.join(WEB_ROOT, "observatories.json")
 MEDIA_DIR = os.path.join(WEB_ROOT, "media")            # generated videos (not in git)
-PLAYLIST_FILE = os.path.join(MEDIA_DIR, "playlist.txt")
 
 # Scratch space: raw ONC downloads, lock and state files, Chrome profile (not in git).
 WORK_DIR = os.path.join(ROOT, "work")
-DOWNLOAD_DIR = os.path.join(WORK_DIR, "downloads")
 
 LOG_DIR = os.path.join(ROOT, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "display_log.txt")
@@ -64,10 +65,6 @@ def get_token():
     return None
 
 
-def get_location_code():
-    return get_setting("ONC_LOCATION_CODE", "CCIP")
-
-
 def is_test_mode():
     """TEST_MODE=yes in .env makes every update download only 2 clips."""
     return str(get_setting("TEST_MODE", "")).lower() in ("1", "yes", "true", "on")
@@ -78,6 +75,44 @@ def get_port():
         return int(get_setting("DISPLAY_PORT", "8000"))
     except ValueError:
         return 8000
+
+
+# --- Observatories ---------------------------------------------------------------
+# The list lives in web_display/observatories.json so the web page can read it too.
+def load_observatories():
+    """Returns (default_id, {id: observatory}) from observatories.json."""
+    with open(OBSERVATORIES_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    return data["default"], data["observatories"]
+
+
+def get_observatory(obs_id=None):
+    """The observatory with this id (or the default), with its id included. KeyError if unknown."""
+    default_id, observatories = load_observatories()
+    obs_id = obs_id or default_id
+    return {"id": obs_id, **observatories[obs_id]}
+
+
+def observatory_port(obs_id):
+    """Each observatory has its own web server: DISPLAY_PORT for the first one in
+    observatories.json, DISPLAY_PORT + 1 for the second, and so on."""
+    _, observatories = load_observatories()
+    return get_port() + list(observatories).index(obs_id)
+
+
+def observatory_paths(obs_id):
+    """Where one observatory's videos, cached clips, lock and state files live."""
+    media = os.path.join(MEDIA_DIR, obs_id)
+    return SimpleNamespace(
+        media=media,
+        playlist=os.path.join(media, "playlist.txt"),
+        clips=os.path.join(WORK_DIR, "clips", obs_id),      # raw ONC clips, kept between runs
+        lock=os.path.join(WORK_DIR, f"update_{obs_id}.lock"),
+        concat_list=os.path.join(WORK_DIR, f"ffmpeg_list_{obs_id}.txt"),
+        stitched=os.path.join(WORK_DIR, f"stitched_{obs_id}.mp4"),
+        launcher_state=os.path.join(WORK_DIR, f"launcher_{obs_id}.json"),
+        browser_profile=os.path.join(WORK_DIR, f"browser_{obs_id}"),
+    )
 
 
 # --- Logging -------------------------------------------------------------------

@@ -9,7 +9,6 @@
 logs/
 work/
 web_display/media/
-web_display/map.png
 # Log location used by older versions
 web_display/00_diagnosticLog.txt
 

@@ -1,0 +1,36 @@
+{
+  "width": 720,
+  "height": 864,
+  "places": [
+    {
+      "id": "here",
+      "label": "BMSC",
+      "name": "Bamfield Marine Sciences Centre",
+      "lat": 48.835634,
+      "lon": -125.135288,
+      "labelSide": "right",
+      "x": 0.444,
+      "y": 0.8342
+    },
+    {
+      "id": "china_creek",
+      "label": "China Creek",
+      "name": "China Creek Observatory",
+      "lat": 49.153847,
+      "lon": -124.802429,
+      "labelSide": "left",
+      "x": 0.9167,
+      "y": 0.26
+    },
+    {
+      "id": "folger_pinnacle",
+      "label": "Folger Pinnacle",
+      "name": "Folger Pinnacle Observatory",
+      "lat": 48.808292,
+      "lon": -125.2815,
+      "labelSide": "below",
+      "x": 0.2363,
+      "y": 0.8835
+    }
+  ]
+}

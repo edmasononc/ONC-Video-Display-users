@@ -1,6 +1,19 @@
-# BMSC China Creek Observatory Display
+# BMSC Observatory Display
 
-A lobby display for the **Bamfield Marine Sciences Centre (BMSC)** visitor centre. It downloads the previous day's underwater footage from the [Ocean Networks Canada (ONC)](https://www.oceannetworks.ca/) China Creek Observatory, stitches it into one loop, and plays it on the TV.
+A lobby display for the **Bamfield Marine Sciences Centre (BMSC)** visitor centre. When started, it downloads the most recent underwater footage from a nearby [Ocean Networks Canada (ONC)](https://www.oceannetworks.ca/) observatory, stitches it into one loop, and plays it on the TV. Each observatory has its own start shortcut and runs on its own, so two screens can show both at once:
+
+| Desktop shortcut | Observatory | ONC location code | Screen | 24 clips |
+|---|---|---|---|---|
+| **start_china_creek** | China Creek Observatory, Alberni Inlet (110 m deep) | `CCIP` | 1 (main) | ~10 GB |
+| **start_folger_pinnacle** | Folger Pinnacle Observatory, Barkley Sound (25 m deep) | `FGPPN` | 2 | ~0.7 GB |
+
+**What plays:** each observatory keeps one saved video of 24 clips (ONC records about one 5-minute clip per hour). Its file name says when its newest footage was recorded, e.g. `web_display/media/china_creek/video_2026-12-05_1400.mp4`. Every time a start shortcut is clicked:
+
+| The saved video is… | What happens |
+|---|---|
+| from **today** | It's shown straight away. Nothing is downloaded |
+| from **yesterday or earlier** (or there isn't one yet) | A new one is made: the **newest clip** is downloaded and loops on screen straight away (with its timestamps) while the **23 clips before it** download; all 24 are then stitched into the new saved video, which replaces the single clip and loops from then on |
+| …and a new one **can't be made** (no internet, ONC has nothing newer, too few clips) | The last saved video is shown |
 
 ---
 
@@ -23,8 +36,8 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 
 1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/) (tested on 3.13) and **Google Chrome**. Microsoft Edge is used if Chrome isn't installed.
 2. Put this folder anywhere, e.g. `Documents\BMSCDisplay`.
-3. Double-click **`create_desktop_shortcuts.bat`**. This adds **Start BMSC Display** and **Stop BMSC Display** to the desktop.
-4. Double-click **Start BMSC Display**. The first run installs what it needs into a `.venv` folder (a few minutes), then asks for your ONC token as described above.
+3. Double-click **`create_desktop_shortcuts.bat`**. This adds **start_china_creek**, **start_folger_pinnacle** and **stop_display** to the desktop.
+4. Double-click either start shortcut. The first run installs what it needs into a `.venv` folder (a few minutes), then asks for your ONC token as described above.
 
 ---
 
@@ -32,14 +45,19 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 
 | To… | Do this |
 |---|---|
-| Start the display | Double-click **Start BMSC Display** on the desktop |
-| Go full screen | Click **⛶ Full Screen** (bottom right). It fades away when the mouse is still |
+| Show China Creek | Double-click **start_china_creek** on the desktop. Its window opens on screen 1 |
+| Show Folger Pinnacle | Double-click **start_folger_pinnacle** on the desktop. Its window opens on screen 2 (or screen 1 if there's only one) |
+| Show both | Double-click both. Each runs on its own |
+| Go full screen | Click **⛶ Full Screen** (bottom right) on that screen. It fades away when the mouse is still |
 | Leave full screen | Move the mouse and click **✖ Exit Full Screen**, or press **Esc** |
-| Close the video window | Close the browser window as usual |
-| Stop everything | Double-click **Stop BMSC Display** |
-| Something looks wrong | Double-click **Start BMSC Display** again. It won't start a second copy: it re-opens the screen and checks for new footage |
+| Turn a display off | Close its browser window. That stops that observatory's display completely |
+| Get today's footage | Double-click the start shortcut. If the saved video isn't from today it makes a new one, even if the display was already running |
 
-On start, the display immediately plays the last downloaded video. Yesterday's footage downloads in the background and the screen switches to it within a minute of it being ready. A full day is about 24 clips of ~300 MB each (~7.5 GB), so this can take up to an hour depending on the internet connection.
+That's all staff need: **start shortcut to turn on, close the window to turn off.** (`stop_display` on the desktop stops everything at once, but is never needed day to day.)
+
+When a new video is being made, the newest clip is usually on screen within a minute or two. Folger Pinnacle's full 24 clips follow a minute or two later; China Creek's clips are much larger (~10 GB for 24) and can take up to an hour the first time. Clips are saved between runs, so making a video again soon after only downloads the clips that are new. Closing the window part-way through is fine: the next start carries on from the clips already saved.
+
+The screen each observatory opens on is the `screen` number in `web_display/observatories.json`.
 
 ---
 
@@ -47,34 +65,41 @@ On start, the display immediately plays the last downloaded video. Yesterday's f
 
 | File | What it does |
 |---|---|
-| `start_display.bat` | What the desktop shortcut runs. Sets up `.venv` on first run, then starts `launch.py` with no console window |
-| `stop_display.bat` | Stops the browser, web server and any download in progress |
-| `launch.py` | Checks the token, starts a web server only this computer can reach (`127.0.0.1:8000`), opens the display in a maximized browser window, starts the updater |
-| `update_video.py` | Downloads yesterday's clips, stitches them with FFmpeg, writes the subtitle (timestamp) file and updates the playlist. Skips if yesterday's video is already showing |
-| `config.py` | Folder locations, reading `.env`, logging |
-| `web_display/` | Everything the browser sees: `index.html`, logo, placeholder video |
+| `start_china_creek.bat`, `start_folger_pinnacle.bat` | What the desktop shortcuts run. Each calls `start_display.bat` with its observatory |
+| `start_display.bat` | Sets up `.venv` on first run, then starts `launch.py` with no console window. With no observatory given it shows China Creek |
+| `stop_display.bat` | Stops every display: browsers, web servers and any video being made |
+| `launch.py` | For one observatory: checks the token, starts its own web server that only this computer can reach (port `DISPLAY_PORT` for China Creek, `DISPLAY_PORT + 1` for Folger Pinnacle; 8000/8001 by default), opens its page in its own maximized browser window on its screen, runs the updater. Stops the server (and any video being made) when that window is closed |
+| `update_video.py` | For one observatory: applies the today/older rule above. When making a video it shows the newest clip, stitches the newest 24 with FFmpeg, writes the subtitle (timestamp) file and updates the playlist |
+| `config.py` | Folder locations, reading `.env` and the observatory list, logging |
+| `web_display/observatories.json` | **The list of observatories**: display name, map label, ONC location code and position |
+| `web_display/` | Everything the browser sees: `index.html`, logo, placeholder video, map |
 
 The web server only serves the `web_display/` folder, so `.env` and the code can't be read from the browser.
+
+### Adding or changing an observatory
+
+Edit `web_display/observatories.json`, copy one of the `start_*.bat` files and change the id in it, add it to `create_desktop_shortcuts.bat`, then regenerate the map (below) so it gets a marker.
 
 ### Folders created while running (not in git)
 
 ```
-.env                    your settings and token
-.venv/                  Python packages (made by start_display.bat)
-logs/display_log.txt    what happened and when: check here first
-web_display/media/      the current video, subtitles and playlist.txt
-work/                   temporary downloads, lock file, browser profile
+.env                          your settings and token
+.venv/                        Python packages (made by start_display.bat)
+logs/display_log.txt          what happened and when: check here first
+web_display/media/<id>/       each observatory's current video, subtitles and playlist.txt
+work/clips/<id>/              each observatory's newest downloaded clips, reused next start
+work/                         also lock files, launcher state, one browser profile per observatory
 ```
 
-To run an update by hand, or from Task Scheduler for a nightly refresh:
+To run an update by hand:
 
 ```
-.venv\Scripts\python.exe update_video.py           (skips if already up to date)
-.venv\Scripts\python.exe update_video.py --force   (downloads again anyway)
-.venv\Scripts\python.exe update_video.py --test    (quick test: only 2 clips, ~5 minutes)
+.venv\Scripts\python.exe update_video.py --observatory china_creek             (same rule as a start click)
+.venv\Scripts\python.exe update_video.py --observatory folger_pinnacle --force (make a new video even if today's exists)
+.venv\Scripts\python.exe update_video.py --observatory folger_pinnacle --test  (quick test: newest 2 clips only)
 ```
 
-To make every update a 2-clip test (including ones started from the desktop shortcut), add `TEST_MODE=yes` to `.env`. Remove the line to go back to full days. Test videos are tagged `_TEST`, so the next normal run always replaces them with a full day.
+To make every update a 2-clip test (including ones started from the desktop shortcuts), add `TEST_MODE=yes` to `.env`. Remove the line to go back to full days. Test videos are saved as `test_<date>_<time>.mp4` and never count as the day's saved video.
 
 ---
 
@@ -86,7 +111,7 @@ All machine-specific settings and generated files are ignored by git, so updatin
 git pull
 ```
 
-Then double-click **Start BMSC Display**. If `requirements.txt` changed, the packages are reinstalled automatically.
+Then double-click a start shortcut. If `requirements.txt` changed, the packages are reinstalled automatically.
 
 Releases are tagged (`v1.0.0`, `v1.1.0`, …). To put a computer on a specific release: `git checkout v1.1.0`.
 
@@ -96,13 +121,22 @@ Releases are tagged (`v1.0.0`, `v1.1.0`, …). To put a computer on a specific r
 
 | Symptom | Check |
 |---|---|
-| Placeholder video keeps playing | `logs/display_log.txt`. A `401 Unauthorized` line means the token in `.env` is wrong or missing |
-| Red text: "Display stopped" | The web server isn't running. Double-click **Start BMSC Display** |
-| "Another program is using port 8000" | Restart the computer, or change `DISPLAY_PORT` in `.env` |
+| Placeholder video keeps playing | `logs/display_log.txt` (lines start with the observatory name). A `401 Unauthorized` line means the token in `.env` is wrong or missing |
+| Red text: "Display stopped" | The web server isn't running. Double-click a start shortcut |
+| "Another program is using port …" | Double-click **stop_display**, then start again. Otherwise restart the computer, or change `DISPLAY_PORT` in `.env` (each observatory uses that port plus its position in the list) |
 | Timestamps wrong | Check the computer's clock and time zone |
-| Setup window shows an error | Python missing or no internet during first run. Run `start_display.bat` again |
+| Setup window shows an error | Python missing or no internet during first run. Run the start shortcut again |
 
-The map generator in `map/` needs extra packages: `pip install -r requirements-map.txt`.
+### The map
+
+The map in the top-left corner is `web_display/map.png`, and the marker positions are in `web_display/map.json`. The page shows BMSC plus the observatory on screen. Both files are made by `map/generate_map.py` from the GEBCO elevation file in `map/` and the observatory list, and are committed, so the lobby computer doesn't need the mapping packages. To change the map, install the extra packages on your own machine and run the generator from this folder:
+
+```
+pip install -r requirements-map.txt
+python map/generate_map.py
+```
+
+The map covers exactly the area of the GEBCO file. An observatory outside that area is left off (the generator prints a warning). If `map.json` is missing, the page simply hides the map.
 
 ---
 

@@ -1,0 +1,23 @@
+{
+  "default": "china_creek",
+  "observatories": {
+    "china_creek": {
+      "name": "China Creek Observatory",
+      "mapLabel": "China Creek",
+      "locationCode": "CCIP",
+      "lat": 49.153847,
+      "lon": -124.802429,
+      "labelSide": "left",
+      "screen": 1
+    },
+    "folger_pinnacle": {
+      "name": "Folger Pinnacle Observatory",
+      "mapLabel": "Folger Pinnacle",
+      "locationCode": "FGPPN",
+      "lat": 48.808292,
+      "lon": -125.2815,
+      "labelSide": "below",
+      "screen": 2
+    }
+  }
+}

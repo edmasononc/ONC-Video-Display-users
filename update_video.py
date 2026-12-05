@@ -1,14 +1,37 @@
-"""Downloads yesterday's observatory footage from ONC and stitches it into one looping video.
+"""Keeps each observatory's looping video current: one new video per day, made on start.
 
-launch.py runs this in the background every time the display is started. It can also
-be run on its own, e.g. from Task Scheduler:
+launch.py runs this every time a start shortcut is clicked. The saved video's file name
+says when its newest footage was recorded (local time), e.g.
 
-    .venv\\Scripts\\python.exe update_video.py           (skips if yesterday's video is already on screen)
-    .venv\\Scripts\\python.exe update_video.py --force   (downloads again anyway)
-    .venv\\Scripts\\python.exe update_video.py --test    (quick test: only 2 clips)
+    web_display/media/china_creek/video_2026-12-05_1400.mp4
+
+and the rule is:
+  * the newest saved video is from today      -> show it; nothing is downloaded
+  * it's from yesterday or earlier (or none)  -> try to make a new one:
+        1. ask ONC for the most recent clips (about one 5-minute clip per hour),
+        2. download the newest clip and show it straight away, looping, with its
+           timestamps,
+        3. download the 23 clips before it, stitch all 24 into a new saved video and
+           show that; it loops from then on
+  * a new video can't be made (no internet, ONC has nothing newer, too few clips,
+    stitching fails)                          -> show the last saved video again
+
+Downloaded clips are kept in work/clips/<id>/ and reused, so making a video again soon
+after only downloads the clips that are new.
+
+It can also be run on its own:
+
+    .venv\\Scripts\\python.exe update_video.py --observatory china_creek
+    .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --force   (make a new one even if today's exists)
+    .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --test    (quick test: newest 2 clips only)
+
+Observatories are listed in web_display/observatories.json; without --observatory the
+default one is used. Each has its own folder (web_display/media/<id>/), so two can run
+at the same time.
 
 The ONC API token is read from the .env file (see .env.example). TEST_MODE=yes in .env
-turns on test mode for every update, including ones started by the desktop shortcut.
+turns on test mode for every run, including ones started by the desktop shortcuts.
+Test videos are saved as test_<date>_<time>.mp4 and never count as the day's video.
 """
 import argparse
 import concurrent.futures
@@ -21,88 +44,332 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 import config
-from config import log_message
 
-MIN_CLIPS = 12            # fewer clips than this and we keep showing the current video
-TEST_CLIPS = 2            # test mode downloads only this many clips
-TEST_TAG = "_TEST"        # added to test-mode file names
-CLIP_SECONDS = 300       # each ONC archive clip is 5 minutes long
+CLIP_COUNT = 24           # the newest clip plus the 23 before it
+LOOKBACK = timedelta(hours=30)  # how far back to ask ONC for clips (a little over a day, for gaps)
+MIN_CLIPS = 12            # fewer clips than this and a new video isn't made
+TEST_CLIPS = 2            # test mode uses only the newest clips
+CLIP_SECONDS = 300        # each ONC archive clip is about 5 minutes long
 DOWNLOAD_WORKERS = 12
-LOCK_FILE = os.path.join(config.WORK_DIR, "update.lock")
 CREATE_NO_WINDOW = 0x08000000
+ONC_TIME = "%Y-%m-%dT%H:%M:%S.000Z"
+NAME_TIME = "%Y-%m-%d_%H%M"     # local time of the newest clip, used in file names
 CLIP_TIME_RE = re.compile(r"(\d{8}T\d{6})")
+SAVED_RE = re.compile(r"^(video|test)_(\d{4}-\d{2}-\d{2}_\d{4})\.mp4$")
+
+# Files in web_display/media/<id>/:
+#   video_<date>_<time>.mp4/.vtt   saved videos of 24 stitched clips
+#   test_<date>_<time>.mp4/.vtt    test mode
+#   clip_<date>_<time>.mp4/.vtt    the newest clip on its own, shown while a video is made
+#   playlist.txt                   which of them the page plays
+MEDIA_PATTERNS = ("video_*", "test_*", "clip_*", "day_*", "timestamps_*")
 
 
-# --- Run only one update at a time ----------------------------------------------
-def acquire_lock():
-    """Creates the lock file. Returns False if another update is still running."""
-    os.makedirs(config.WORK_DIR, exist_ok=True)
-    for _ in range(2):
+class Clip:
+    def __init__(self, filename, size, folder):
+        self.name = filename
+        self.size = size
+        self.path = os.path.join(folder, filename)
+        self.start = clip_start_time(filename)
+
+    def cached(self):
+        """Already downloaded completely (a half-finished download has the wrong size)."""
         try:
-            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+            return self.size is None or os.path.getsize(self.path) == self.size
+        except OSError:
+            return False
+
+    def local(self):
+        return self.start.astimezone(config.LOCAL_TZ)
+
+    def local_time(self):
+        return self.local().strftime("%b %d, %I:%M %p")
+
+
+class Saved:
+    """A saved video in the media folder."""
+
+    def __init__(self, video, kind, time):
+        self.video = video
+        self.vtt = os.path.splitext(video)[0] + ".vtt"
+        self.kind = kind
+        self.time = time
+
+    def describe(self):
+        return f"{self.video} (newest footage {self.time:%b %d, %I:%M %p})"
+
+
+class Update:
+    """One run for one observatory."""
+
+    def __init__(self, observatory):
+        self.obs = observatory
+        self.paths = config.observatory_paths(observatory["id"])
+
+    def log(self, message):
+        config.log_message(f"[{self.obs['mapLabel']}] {message}")
+
+    # --- Run only one at a time per observatory -----------------------------------
+    def acquire_lock(self):
+        """Creates the lock file. Returns False if another run is still going."""
+        lock = self.paths.lock
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        for _ in range(2):
             try:
-                with open(LOCK_FILE) as f:
-                    owner = int(f.read().strip() or 0)
-            except (OSError, ValueError):
-                owner = 0
-            if config.pid_alive(owner):
-                return False
-            # Left behind by an update that was stopped part-way: take it over.
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    with open(lock) as f:
+                        owner = int(f.read().strip() or 0)
+                except (OSError, ValueError):
+                    owner = 0
+                if config.pid_alive(owner):
+                    return False
+                # Left behind by a run that was stopped part-way: take it over.
+                try:
+                    os.remove(lock)
+                except OSError:
+                    return False
+                continue
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        return False
+
+    def release_lock(self):
+        try:
+            os.remove(self.paths.lock)
+        except OSError:
+            pass
+
+    # --- Saved videos and the playlist ------------------------------------------------
+    def latest_saved(self, kind):
+        """The newest saved video of this kind ("video" or "test") that has its
+        timestamps file, or None."""
+        found = []
+        for path in glob.glob(os.path.join(self.paths.media, f"{kind}_*.mp4")):
+            match = SAVED_RE.match(os.path.basename(path))
+            if not match:
+                continue
+            saved = Saved(os.path.basename(path), match.group(1),
+                          datetime.strptime(match.group(2), NAME_TIME))
+            if os.path.exists(os.path.join(self.paths.media, saved.vtt)):
+                found.append(saved)
+        return max(found, key=lambda s: s.time) if found else None
+
+    def show(self, video, vtt):
+        """Points the playlist (what the page plays) at a video, if it isn't already."""
+        wanted = f"{video},{vtt}"
+        try:
+            with open(self.paths.playlist, encoding="utf-8") as f:
+                if f.read().strip() == wanted:
+                    return
+        except OSError:
+            pass
+        os.makedirs(self.paths.media, exist_ok=True)
+        write_text_atomic(self.paths.playlist, wanted)
+
+    def show_newest_clip(self, clip):
+        """Shows one clip on its own (the page loops it) while the new video is made."""
+        video = f"clip_{clip.local():{NAME_TIME}}.mp4"
+        target = os.path.join(self.paths.media, video)
+        if not os.path.exists(target):
             try:
-                os.remove(LOCK_FILE)
+                os.link(clip.path, target)          # no copy needed: same file, second name
             except OSError:
-                return False
-            continue
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
+                shutil.copy2(clip.path, target)
+        vtt = os.path.splitext(video)[0] + ".vtt"
+        write_text_atomic(os.path.join(self.paths.media, vtt), build_vtt([clip]))
+        self.show(video, vtt)
+
+    def remove_old_media(self, keep):
+        """Deletes other videos/timestamp files, keeping the names in `keep`."""
+        for pattern in MEDIA_PATTERNS:
+            for path in glob.glob(os.path.join(self.paths.media, pattern)):
+                if os.path.basename(path) not in keep:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass  # still being played; it will be removed next time
+
+    # --- The rule ---------------------------------------------------------------------
+    def run(self, force, test):
+        kind = "test" if test else "video"
+        saved = self.latest_saved(kind)
+        today = datetime.now(config.LOCAL_TZ).date()
+
+        if saved and saved.time.date() == today and not force:
+            self.log(f"Today's video is already saved: {saved.describe()}. Showing it.")
+            self.show(saved.video, saved.vtt)
+            return 0
+
+        if saved:
+            self.log(f"The saved video is from {saved.time:%b %d}, not today: making a new one.")
+        else:
+            self.log("No saved video yet: making one.")
+        try:
+            made = self.make_video(kind, test, saved)
+        except Exception as e:
+            self.log(f"ERROR: Making the new video failed. Details: {e}.")
+            made = False
+
+        if not made:
+            if saved:
+                self.log(f"Showing the last saved video instead: {saved.describe()}.")
+                self.show(saved.video, saved.vtt)
+            else:
+                self.log("There's no saved video to fall back on yet; the screen keeps "
+                         "whatever it is showing.")
+        return 0
+
+    def make_video(self, kind, test, saved):
+        """Makes and shows a new saved video. Returns False if that isn't possible."""
+        p = self.paths
+        token = config.get_token()
+        if not token:
+            self.log("ERROR: No ONC API token set. Open the .env file in the BMSCDisplay folder "
+                     "and paste your token after ONC_TOKEN=")
+            return False
+
+        os.makedirs(p.clips, exist_ok=True)
+        os.makedirs(p.media, exist_ok=True)
+        # Download folder used by older versions; clips are now kept in work/clips/.
+        shutil.rmtree(os.path.join(config.WORK_DIR, "downloads", self.obs["id"]), ignore_errors=True)
+
+        try:
+            from onc import ONC
+            onc = ONC(token, outPath=p.clips)
+            now = datetime.now(timezone.utc)
+            files = onc.getArchivefile({
+                "locationCode": self.obs["locationCode"],
+                "deviceCategoryCode": "VIDEOCAM",
+                "extension": "mp4",
+                "dateFrom": (now - LOOKBACK).strftime(ONC_TIME),
+                "dateTo": now.strftime(ONC_TIME),
+                "returnOptions": "all",
+            }).get("files", [])
+        except Exception as e:
+            self.log(f"ERROR: Could not get the list of videos from ONC. Details: {e}. "
+                     f"Please email {config.SUPPORT_CONTACT} if this persists.")
+            return False
+
+        clips = []
+        for f in files:
+            name, size = (f.get("filename"), f.get("fileSize")) if isinstance(f, dict) else (f, None)
+            clip = Clip(name, size, p.clips)
+            if clip.start is None:
+                self.log(f"WARNING: Could not read a timestamp from {name}; skipping it.")
+                continue
+            clips.append(clip)
+        clips.sort(key=lambda c: c.start)
+        clips = clips[-(TEST_CLIPS if test else CLIP_COUNT):]   # the newest clip and the ones before it
+        min_clips = TEST_CLIPS if test else MIN_CLIPS
+
+        if not clips:
+            self.log("WARNING: ONC has no recent video.")
+            return False
+        newest = clips[-1]
+        video = f"{kind}_{newest.local():{NAME_TIME}}.mp4"
+        if saved and saved.video == video:
+            self.log(f"ONC has nothing newer than the saved video (newest clip {newest.local_time()}).")
+            return False
+        if len(clips) < min_clips:
+            self.log(f"WARNING: ONC only has {len(clips)} recent clips (at least {min_clips} needed).")
+            return False
+
+        self.log("--------------------------------------------------")
+        self.log(f"MAKING A NEW VIDEO OF THE NEWEST {len(clips)} CLIPS "
+                 f"({self.obs['name']}, {self.obs['locationCode']})")
+        if test:
+            self.log(f"TEST MODE: only the newest {TEST_CLIPS} clips "
+                     "(turn off by removing TEST_MODE from .env).")
+        self.log(f"Step 1: Using {len(clips)} clips from {clips[0].local_time()} to {newest.local_time()}.")
+
+        # Clips that are no longer among the newest ones aren't needed any more.
+        wanted = {c.name for c in clips}
+        for path in glob.glob(os.path.join(p.clips, "*")):
+            if os.path.basename(path) not in wanted:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        self.log(f"Step 2: Getting the newest clip ({newest.local_time()}) to show straight away...")
+        if self.fetch(onc, newest):
+            self.show_newest_clip(newest)
+            self.log("Showing the newest 5-minute clip on a loop while the rest download.")
+        else:
+            self.log("WARNING: Could not download the newest clip; carrying on with the rest.")
+
+        missing = [c for c in clips[:-1] if not c.cached()]
+        self.log(f"Step 3: Downloading {len(missing)} more clip(s) "
+                 f"({len(clips) - 1 - len(missing)} already saved from earlier)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+            list(pool.map(lambda c: self.fetch(onc, c), missing))
+
+        ready = [c for c in clips if c.cached()]
+        self.log(f"Step 4: {len(ready)} of {len(clips)} clips downloaded.")
+        if len(ready) < min_clips:
+            self.log(f"WARNING: Not enough clips downloaded to make the video (at least {min_clips} needed).")
+            return False
+
+        self.log("Step 5: Stitching the clips together via FFmpeg (this may take a few minutes)...")
+        with open(p.concat_list, "w", encoding="utf-8") as f:
+            for c in ready:
+                f.write("file '" + c.path.replace("\\", "/").replace("'", "'\\''") + "'\n")
+        import imageio_ffmpeg
+        result = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "concat", "-safe", "0", "-i", p.concat_list, "-c", "copy", p.stitched],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+        try:
+            os.remove(p.concat_list)
+        except OSError:
+            pass
+        if result.returncode != 0:
+            details = " | ".join(result.stderr.strip().splitlines()[-3:])
+            self.log(f"ERROR: FFmpeg could not stitch the videos. Details: {details}.")
+            return False
+
+        self.log(f"Step 6: Saving {video} and putting it on screen...")
+        on_screen = read_playlist_names(p.playlist)
+        vtt = os.path.splitext(video)[0] + ".vtt"
+        os.replace(p.stitched, os.path.join(p.media, video))
+        write_text_atomic(os.path.join(p.media, vtt), build_vtt(ready))
+        self.show(video, vtt)
+        # Older saved videos go; whatever was on screen until now is kept until next
+        # time, because the browser may still be playing it.
+        self.remove_old_media(keep={video, vtt, *on_screen})
+
+        self.log(f"SUCCESS: {len(ready)} clips ({ready[0].local_time()} to {newest.local_time()}) "
+                 "saved and on display within a minute.")
         return True
-    return False
 
-
-def release_lock():
-    try:
-        os.remove(LOCK_FILE)
-    except OSError:
-        pass
+    def fetch(self, onc, clip):
+        """Downloads one clip unless it's already saved. Returns True if it's ready."""
+        if clip.cached():
+            return True
+        try:
+            onc.downloadArchivefile(clip.name, overwrite=True)
+        except Exception:
+            pass  # missing clips are caught by the count check
+        return clip.cached()
 
 
 # --- Helpers ----------------------------------------------------------------------
-def yesterday_window():
-    """Start/end of the previous local day, as ONC-format UTC strings, plus a YYYYMMDD label."""
-    now_local = datetime.now(config.LOCAL_TZ)
-    start = (now_local - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1) - timedelta(seconds=1)
-    fmt = "%Y-%m-%dT%H:%M:%S.000Z"
-    return (
-        start.astimezone(timezone.utc).strftime(fmt),
-        end.astimezone(timezone.utc).strftime(fmt),
-        start.strftime("%Y%m%d"),
-    )
-
-
-def read_playlist():
-    """Returns (video_name, vtt_name) from the playlist, or (None, None)."""
+def read_playlist_names(path):
     try:
-        with open(config.PLAYLIST_FILE, encoding="utf-8") as f:
-            parts = f.read().strip().split(",")
-        if len(parts) == 2:
-            return parts[0], parts[1]
+        with open(path, encoding="utf-8") as f:
+            return [n for n in f.read().strip().split(",") if n]
     except OSError:
-        pass
-    return None, None
+        return []
 
 
-def already_current(date_label):
-    """True if yesterday's full video is already on display (a test-mode video doesn't count)."""
-    video, _ = read_playlist()
-    return bool(video) and video.startswith(f"video_{date_label}_") and TEST_TAG not in video \
-        and os.path.exists(os.path.join(config.MEDIA_DIR, video))
-
-
-def clip_start_time(path):
+def clip_start_time(filename):
     """UTC start time from an ONC clip name such as CAMERA_20261120T000000.000Z.mp4."""
-    match = CLIP_TIME_RE.search(os.path.basename(path))
+    match = CLIP_TIME_RE.search(os.path.basename(filename or ""))
     if not match:
         return None
     return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
@@ -114,6 +381,18 @@ def format_vtt_time(seconds):
     return f"{hours:02}:{minutes:02}:{secs:02}.000"
 
 
+def build_vtt(clips):
+    """Timestamps track: one cue per clip holding its real start time (ms since 1970, UTC)."""
+    lines = ["WEBVTT", ""]
+    for i, clip in enumerate(clips):
+        lines += [
+            f"{format_vtt_time(i * CLIP_SECONDS)} --> {format_vtt_time((i + 1) * CLIP_SECONDS)}",
+            str(int(clip.start.timestamp() * 1000)),
+            "",
+        ]
+    return "\n".join(lines)
+
+
 def write_text_atomic(path, text):
     """Writes a file so the web page never sees it half-written."""
     tmp = path + ".tmp"
@@ -122,171 +401,35 @@ def write_text_atomic(path, text):
     os.replace(tmp, path)
 
 
-def remove_old_media(keep):
-    """Deletes old stitched videos/subtitles, keeping the names in `keep`."""
-    for pattern in ("video_*.mp4", "timestamps_*.vtt"):
-        for path in glob.glob(os.path.join(config.MEDIA_DIR, pattern)):
-            if os.path.basename(path) not in keep:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass  # still being played; it will be removed next time
-
-
-# --- The update -----------------------------------------------------------------------
-def run_update(force, test):
-    token = config.get_token()
-    if not token:
-        log_message("ERROR: No ONC API token set. Open the .env file in the BMSCDisplay folder "
-                    "and paste your token after ONC_TOKEN=")
-        return 1
-
-    date_from, date_to, date_label = yesterday_window()
-    if not force and not test and already_current(date_label):
-        log_message(f"Video for {date_label} is already on display. Nothing to download.")
-        return 0
-
-    log_message("--------------------------------------------------")
-    log_message("STARTING DAILY VIDEO UPDATE PROCESS")
-    if test:
-        log_message(f"TEST MODE: only {TEST_CLIPS} clips will be downloaded "
-                    "(turn off by removing TEST_MODE from .env).")
-
-    # A fresh, empty download folder each run, so leftovers from a failed run
-    # (or anything else) never end up stitched into the video.
-    shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
-    os.makedirs(config.DOWNLOAD_DIR, exist_ok=True)
-    os.makedirs(config.MEDIA_DIR, exist_ok=True)
-
-    log_message("Step 1: Connecting to ONC API...")
-    try:
-        from onc import ONC
-        onc = ONC(token, outPath=config.DOWNLOAD_DIR)
-    except Exception as e:
-        log_message(f"ERROR: Could not connect to ONC API. Details: {e}. "
-                    f"Please email {config.SUPPORT_CONTACT} if this persists.")
-        return 1
-
-    log_message(f"Step 2: Fetching list of available videos from {date_from} to {date_to} UTC...")
-    params = {
-        "locationCode": config.get_location_code(),
-        "deviceCategoryCode": "VIDEOCAM",
-        "extension": "mp4",
-        "dateFrom": date_from,
-        "dateTo": date_to,
-    }
-    filenames = onc.getArchivefile(params).get("files", [])
-    if not filenames:
-        log_message("WARNING: No new files found for yesterday on the server. "
-                    "Display will loop existing video.")
-        return 0
-
-    log_message(f"Step 3: Found {len(filenames)} files on server. Starting background downloads...")
-    if test:
-        filenames = sorted(filenames)[:TEST_CLIPS]
-    min_clips = TEST_CLIPS if test else MIN_CLIPS
-
-    def download(name):
-        try:
-            onc.downloadArchivefile(name, overwrite=True)
-        except Exception:
-            pass  # missing files are caught by the count check below
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-        list(pool.map(download, filenames))
-
-    log_message("Step 4: Downloads complete. Validating files...")
-    clips = []
-    for path in glob.glob(os.path.join(config.DOWNLOAD_DIR, "**", "*.mp4"), recursive=True):
-        start = clip_start_time(path)
-        if start is None:
-            log_message(f"WARNING: Could not read a timestamp from {os.path.basename(path)}; skipping it.")
-            continue
-        clips.append((start, path))
-    clips.sort()
-
-    if len(clips) < min_clips:
-        log_message(f"WARNING: Only {len(clips)} of expected files successfully downloaded. "
-                    "Minimum threshold not met.")
-        log_message("Aborting update. Display will continue to loop the current video.")
-        shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
-        return 0
-
-    log_message("Step 5: File count verified. Generating dynamic subtitles (WebVTT)...")
-    unique_id = datetime.now(config.LOCAL_TZ).strftime("%H%M%S")
-    tag = TEST_TAG if test else ""
-    final_video = f"video_{date_label}_{unique_id}{tag}.mp4"
-    final_vtt = f"timestamps_{date_label}_{unique_id}{tag}.vtt"
-
-    vtt_lines = ["WEBVTT", ""]
-    concat_lines = []
-    for i, (start, path) in enumerate(clips):
-        concat_path = path.replace("\\", "/").replace("'", "'\\''")
-        concat_lines.append(f"file '{concat_path}'")
-        vtt_lines += [
-            f"{format_vtt_time(i * CLIP_SECONDS)} --> {format_vtt_time((i + 1) * CLIP_SECONDS)}",
-            str(int(start.timestamp() * 1000)),
-            "",
-        ]
-
-    list_file = os.path.join(config.WORK_DIR, "ffmpeg_list.txt")
-    stitched = os.path.join(config.WORK_DIR, "stitched.mp4")
-    with open(list_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(concat_lines) + "\n")
-
-    log_message("Step 6: Stitching videos together via FFmpeg (this may take a few minutes)...")
-    import imageio_ffmpeg
-    result = subprocess.run(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
-         "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", stitched],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        creationflags=CREATE_NO_WINDOW,
-    )
-    if result.returncode != 0:
-        details = " | ".join(result.stderr.strip().splitlines()[-3:])
-        log_message(f"ERROR: FFmpeg could not stitch the videos. Details: {details}. "
-                    "Display will continue to loop the current video.")
-        return 1
-
-    log_message("Step 7: Video stitched successfully. Finalizing files and cleaning up hard drive...")
-    previous_video, previous_vtt = read_playlist()
-    os.replace(stitched, os.path.join(config.MEDIA_DIR, final_video))
-    write_text_atomic(os.path.join(config.MEDIA_DIR, final_vtt), "\n".join(vtt_lines))
-    write_text_atomic(config.PLAYLIST_FILE, f"{final_video},{final_vtt}")
-
-    # Keep the previous video for now: the browser may still be playing it.
-    remove_old_media(keep={final_video, final_vtt, previous_video, previous_vtt})
-    shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)
-    try:
-        os.remove(list_file)
-    except OSError:
-        pass
-
-    log_message(f"SUCCESS: {len(clips)} videos downloaded and will be added to the display "
-                "within a minute.")
-    return 0
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--observatory", help="id from web_display/observatories.json (default: the default one)")
     parser.add_argument("--force", action="store_true",
-                        help="download again even if yesterday's video is already on display")
+                        help="make a new video even if today's is already saved")
     parser.add_argument("--test", action="store_true",
-                        help=f"quick test: download only {TEST_CLIPS} clips")
+                        help=f"quick test: use only the newest {TEST_CLIPS} clips")
     args = parser.parse_args()
 
     os.chdir(config.ROOT)
-    if not acquire_lock():
-        log_message("Another video update is already running. Skipping this one.")
+    try:
+        observatory = config.get_observatory(args.observatory)
+    except KeyError:
+        config.log_message(f"ERROR: Unknown observatory '{args.observatory}'. "
+                           "Check web_display/observatories.json.")
+        return 1
+
+    update = Update(observatory)
+    if not update.acquire_lock():
+        update.log("Already making a video for this observatory. Leaving it to finish.")
         return 0
     try:
-        return run_update(args.force, args.test or config.is_test_mode())
+        return update.run(args.force, args.test or config.is_test_mode())
     except Exception as e:
-        log_message(f"ERROR: Process crashed unexpectedly. Details: {e}. "
-                    f"Please email {config.SUPPORT_CONTACT} with this message.")
+        update.log(f"ERROR: Process crashed unexpectedly. Details: {e}. "
+                   f"Please email {config.SUPPORT_CONTACT} with this message.")
         return 1
     finally:
-        release_lock()
+        update.release_lock()
 
 
 if __name__ == "__main__":

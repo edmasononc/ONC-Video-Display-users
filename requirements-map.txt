@@ -1,5 +1,8 @@
 # Only needed for map/generate_map.py, not for the display itself.
+# The map it makes (web_display/map.png + map.json) is committed, so the
+# lobby computer doesn't need these.
 matplotlib==3.10.8
+scipy==1.17.1
 cartopy[ows]==0.25.0
 xarray==2026.4.0
 netCDF4==1.7.4
