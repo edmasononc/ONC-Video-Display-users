@@ -316,8 +316,16 @@
         window.addEventListener('load', loadLatestVideo);
         
         // NEW: Check the playlist file every 60 seconds in the background
-        setInterval(loadLatestVideo, 60000); 
+        setInterval(loadLatestVideo, 60000);
         // ---------------------------------
+
+        // Tell the display's server this page is still open. If it stops hearing from
+        // the page (the window was closed), it shuts this display down.
+        function heartbeat() {
+            fetch('/bmsc-display-heartbeat', { cache: 'no-store' }).catch(() => {});
+        }
+        heartbeat();
+        setInterval(heartbeat, 15000);
 
 
         // --- THE MAP ---

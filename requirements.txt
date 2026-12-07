@@ -1,5 +1,7 @@
 onc==2.6.0
 imageio-ffmpeg==0.6.0
 rangehttpserver==1.4.0
+# Draws the overlay (map, logo, name box) burned into the USB video
+pillow==13.0.0
 # Time-zone rules. BC changed its clock rules in 2026: older data is an hour off.
 tzdata>=2026.6

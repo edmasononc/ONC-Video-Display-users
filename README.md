@@ -34,6 +34,8 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 
 ## Setting up a new computer (once)
 
+These steps are for **Windows**. For a Mac, see [Using a Mac](#using-a-mac) below.
+
 ### 1. Install
 
 | Install | From | Notes |
@@ -43,7 +45,7 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 | **Google Chrome** (optional) | [google.com/chrome](https://www.google.com/chrome/) | Microsoft Edge (built into Windows 11) is used if Chrome isn't installed |
 
 Nothing else needs installing by hand:
-- **The Python packages** (`onc`, `imageio-ffmpeg`, `rangehttpserver`, `tzdata`) are installed automatically into a `.venv` folder on the first start. That needs internet access to pypi.org.
+- **The Python packages** (`onc`, `imageio-ffmpeg`, `rangehttpserver`, `tzdata`, `pillow`) are installed automatically into a `.venv` folder on the first start. That needs internet access to pypi.org.
 - **FFmpeg** comes inside `imageio-ffmpeg`.
 - **The mapping packages** (`requirements-map.txt`) are only needed to regenerate the map, which is already in the folder.
 
@@ -82,6 +84,34 @@ Double-click **`create_desktop_shortcuts.bat`**. It adds **start_china_creek**, 
 
 ---
 
+## Using a Mac
+
+Everything also works on a Mac (macOS), with `.command` files in place of the `.bat` files. **This hasn't been tested on a real Mac yet**, so try it before relying on it.
+
+| Windows | Mac |
+|---|---|
+| `start_china_creek.bat` | `start_china_creek.command` |
+| `start_folger_pinnacle.bat` | `start_folger_pinnacle.command` |
+| `stop_display.bat` | `stop_display.command` |
+| `make_usb_folger_pinnacle.bat` | `make_usb_folger_pinnacle.command` |
+| `create_desktop_shortcuts.bat` | `create_desktop_shortcuts.command` |
+
+**Setting up a Mac (once):**
+
+1. Install **Python 3.10 or newer** from [python.org](https://www.python.org/downloads/) (the macOS installer) and **Google Chrome** (Microsoft Edge is used if Chrome isn't installed).
+2. Get the project: in **Terminal**, from the folder it should live in (e.g. `cd ~/Documents`), run `git clone https://github.com/edmasononc/ONC-Video-Display-users.git BMSCDisplay`. If the Mac asks to install the "command line developer tools" for `git`, let it, then run the command again.
+   - If you download the project as a zip instead, macOS may refuse to open the `.command` files the first time ("can't be opened because it is from an unidentified developer"): right-click the file → **Open** → **Open**, once per file.
+3. In Finder, double-click **`start_china_creek.command`**. A Terminal window opens; the first time it installs the Python packages (a few minutes). A box then asks for the ONC token: paste it and click **Save**. When it says the display is starting, the Terminal window can be closed.
+4. Double-click **`create_desktop_shortcuts.command`** to put **start_china_creek**, **start_folger_pinnacle** and **stop_display** on the Desktop.
+
+**Differences on a Mac:**
+
+- **Closing the window:** on a Mac, closing Chrome's window doesn't quit Chrome, so the display stops about **3 minutes** after its window is closed (it notices the page has gone quiet). To stop it straight away, press **Cmd+Q** in that Chrome window.
+- **The token** is asked for in a box rather than in Notepad. To change it later, run the start shortcut after deleting the `ONC_TOKEN=` value from `.env` (in Finder press Cmd+Shift+. to see hidden files like `.env`), or edit `.env` in TextEdit.
+- **The USB video** uses Arial for its text (a Mac doesn't have Segoe UI, which the Windows version uses), and Finder opens with the file selected at the end.
+
+---
+
 ## Daily use (staff)
 
 | To… | Do this |
@@ -102,14 +132,38 @@ The screen each observatory opens on is the `screen` number in `web_display/obse
 
 ---
 
+## Folger Pinnacle on a TV with no computer (USB)
+
+For a TV that only has a USB port (like a Google TV with no computer attached), you can make a video file of Folger Pinnacle, put it on a USB stick and let the TV loop it. The observatory name with its running clock, the ONC logo and the map are **part of the picture**, so it looks like the normal display. It doesn't update by itself: make a new file whenever you want newer footage.
+
+**Making the file** (on any Windows computer set up as in [Setting up a new computer](#setting-up-a-new-computer-once), steps 1–3; the display doesn't need to be running):
+
+1. Double-click **`make_usb_folger_pinnacle.bat`** in the BMSCDisplay folder (on a Mac: **`make_usb_folger_pinnacle.command`**).
+2. Leave the window open until it says **Done**. It downloads the newest 24 clips (~0.7 GB; clips the display already saved are reused), then adds the clock, logo and map to each one: roughly 10–30 minutes depending on the computer. Clips it has already done are reused next time, so a remake soon after is quicker.
+3. The `usb` folder opens with the new file selected, e.g. `usb\Folger_Pinnacle_2026-12-07_1400.mp4` (about 1.5 GB; the name says when its newest footage was recorded). Older files in `usb` are deleted, so there's only ever the newest one.
+
+**Putting it on the TV:**
+
+1. Copy the file to a USB stick. It's under 4 GB, so a stick formatted either FAT32 or exFAT works.
+2. Plug the stick into the TV and open the file with a media player app that can repeat a video: the TV's own media/file app if it has one, or **VLC** (free, from the Google Play store on the TV).
+3. Turn on **repeat** (repeat one / loop) in the player, and play it full screen.
+
+The video is 1920×1080 H.264 MP4, about 2 hours long, which TVs' USB players play.
+
+---
+
 ## How it works
 
 | File | What it does |
 |---|---|
 | `start_china_creek.bat`, `start_folger_pinnacle.bat` | What the desktop shortcuts run. Each calls `start_display.bat` with its observatory |
-| `start_display.bat` | Sets up `.venv` on first run, then starts `launch.py` with no console window. With no observatory given it shows China Creek |
+| `start_display.bat` | Runs `setup_python.bat`, then starts `launch.py` with no console window. With no observatory given it shows China Creek |
+| `setup_python.bat` | Sets up `.venv` and its packages on first run, and again whenever `requirements.txt` changes |
+| `make_usb_folger_pinnacle.bat` | Makes the USB video (see above) by running `make_usb_video.py` |
+| `make_usb_video.py` | For one observatory: gets the newest 24 clips (sharing the display's saved clips), draws the map/logo/name overlay with Pillow, burns it and the clock into each clip with FFmpeg, joins them into `usb\<Observatory>_<date>_<time>.mp4` |
 | `stop_display.bat` | Stops every display: browsers, web servers and any video being made |
-| `launch.py` | For one observatory: checks the token, starts its own web server that only this computer can reach (port `DISPLAY_PORT` for China Creek, `DISPLAY_PORT + 1` for Folger Pinnacle; 8000/8001 by default), opens its page in its own maximized browser window on its screen, runs the updater. Stops the server (and any video being made) when that window is closed |
+| `*.command`, `setup_python.sh`, `start_display.sh` | The Mac versions of the `.bat` files (see [Using a Mac](#using-a-mac)) |
+| `launch.py` | For one observatory: checks the token, starts its own web server that only this computer can reach (port `DISPLAY_PORT` for China Creek, `DISPLAY_PORT + 1` for Folger Pinnacle; 8000/8001 by default), opens its page in its own maximized browser window on its screen, runs the updater. Stops the server (and any video being made) when that window is closed: it watches the browser itself, and the page checks in every 15 seconds, so a page that's been gone for 3 minutes also counts as closed |
 | `update_video.py` | For one observatory: applies the today/older rule above. When making a video it shows the newest clip, stitches the newest 24 with FFmpeg, writes the subtitle (timestamp) file and updates the playlist |
 | `config.py` | Folder locations, reading `.env` and the observatory list, logging |
 | `web_display/observatories.json` | **The list of observatories**: display name, map label, ONC location code and position |
@@ -125,10 +179,12 @@ Edit `web_display/observatories.json`, copy one of the `start_*.bat` files and c
 
 ```
 .env                          your settings and token
-.venv/                        Python packages (made by start_display.bat)
+.venv/                        Python packages (made by setup_python.bat)
 logs/display_log.txt          what happened and when: check here first
 web_display/media/<id>/       each observatory's current video, subtitles and playlist.txt
 work/clips/<id>/              each observatory's newest downloaded clips, reused next start
+work/usb/<id>/                clips with the overlay already added, reused by the next USB video
+usb/                          the USB video, ready to copy
 work/                         also lock files, launcher state, one browser profile per observatory
 ```
 

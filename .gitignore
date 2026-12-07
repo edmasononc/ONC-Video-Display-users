@@ -31,3 +31,6 @@ build/
 Thumbs.db
 desktop.ini
 *.lnk
+
+# USB videos made by make_usb_*.bat
+usb/

@@ -1,14 +1,23 @@
 """Shared settings for the BMSC display: folder layout, the .env file and logging.
 
 Your ONC API token lives in the .env file next to this script, not in the code.
-start_display.bat creates .env from .env.example and opens it for you the first time.
+The first start creates .env from .env.example and asks for the token.
+
+Works on Windows and macOS.
 """
 import ctypes
 import json
 import os
+import signal
+import sys
 from datetime import datetime
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, reset_tzpath
+
+IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+# Stops helper programs (FFmpeg, the updater) opening a console window on Windows.
+NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 # --- Folder layout -----------------------------------------------------------
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +38,10 @@ LOG_FILE = os.path.join(LOG_DIR, "display_log.txt")
 MAX_LOG_BYTES = 1_000_000
 
 # --- Fixed settings ------------------------------------------------------------
+# Always use the time-zone rules from the tzdata package (kept up to date through
+# requirements.txt), not the computer's own copy: BC changed its clock rules in 2026,
+# and a Mac that hasn't been updated would otherwise be an hour off.
+reset_tzpath(to=[])
 LOCAL_TZ = ZoneInfo("America/Vancouver")
 SUPPORT_CONTACT = "Ed Mason (edwardmason@oceannetworks.ca)"
 TOKEN_PLACEHOLDER = "paste-your-onc-token-here"
@@ -63,6 +76,23 @@ def get_token():
         if token and token.strip() != TOKEN_PLACEHOLDER:
             return token.strip()
     return None
+
+
+def set_token(token):
+    """Puts the token on the ONC_TOKEN= line of .env (adding the line if needed)."""
+    try:
+        with open(ENV_FILE, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith("ONC_TOKEN="):
+            lines[i] = f"ONC_TOKEN={token.strip()}"
+            break
+    else:
+        lines.append(f"ONC_TOKEN={token.strip()}")
+    with open(ENV_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def is_test_mode():
@@ -149,9 +179,21 @@ def rotate_log():
 
 # --- Processes -----------------------------------------------------------------
 def pid_alive(pid):
-    """True if a Windows process with this id is still running."""
+    """True if a process with this id is still running."""
     if not pid:
         return False
+    if not IS_WINDOWS:
+        try:
+            os.kill(int(pid), 0)        # signal 0: only checks the process exists
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        try:                            # a finished child that hasn't been collected yet
+            done, _ = os.waitpid(int(pid), os.WNOHANG)
+            return done == 0
+        except ChildProcessError:
+            return True
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
@@ -162,3 +204,29 @@ def pid_alive(pid):
         return bool(ok) and exit_code.value == 259  # STILL_ACTIVE
     finally:
         kernel32.CloseHandle(handle)
+
+
+def end_process(pid, wait=10):
+    """Ends a process (on Windows, everything it started too) and waits up to `wait`
+    seconds for it to go."""
+    import subprocess
+    import time
+    if not pid_alive(pid):
+        return
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, creationflags=NO_WINDOW)
+    else:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            return
+    for _ in range(wait * 5):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.2)
+    if not IS_WINDOWS:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass

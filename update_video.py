@@ -23,7 +23,7 @@ part-way, the next start only downloads the clips that hadn't finished.
 
 It can also be run on its own:
 
-    .venv\\Scripts\\python.exe update_video.py --observatory china_creek
+    .venv\\Scripts\\python.exe update_video.py --observatory china_creek          (Mac: .venv/bin/python3 ...)
     .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --force   (make a new one even if today's exists)
     .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --test    (quick test: newest 2 clips only)
 
@@ -60,7 +60,7 @@ DOWNLOAD_URL = "https://data.oceannetworks.ca/api/archivefile/download"
 # fewer at once means each clip finishes, and is kept, sooner.
 DOWNLOAD_WORKERS = 4
 DOWNLOAD_CHUNK = 1 << 20       # write to disk every 1 MB
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = config.NO_WINDOW   # no console window for FFmpeg on Windows
 ONC_TIME = "%Y-%m-%dT%H:%M:%S.000Z"
 NAME_TIME = "%Y-%m-%d_%H%M"     # local time of the newest clip, used in file names
 CLIP_TIME_RE = re.compile(r"(\d{8}T\d{6})")
@@ -242,38 +242,13 @@ class Update:
                      "and paste your token after ONC_TOKEN=")
             return False
 
-        os.makedirs(p.clips, exist_ok=True)
         os.makedirs(p.media, exist_ok=True)
-        # Download folder used by older versions; clips are now kept in work/clips/.
-        shutil.rmtree(os.path.join(config.WORK_DIR, "downloads", self.obs["id"]), ignore_errors=True)
-
         try:
-            from onc import ONC
-            onc = ONC(token, outPath=p.clips)
-            now = datetime.now(timezone.utc)
-            files = onc.getArchivefile({
-                "locationCode": self.obs["locationCode"],
-                "deviceCategoryCode": "VIDEOCAM",
-                "extension": "mp4",
-                "dateFrom": (now - LOOKBACK).strftime(ONC_TIME),
-                "dateTo": now.strftime(ONC_TIME),
-                "returnOptions": "all",
-            }).get("files", [])
+            clips = self.recent_clips(token, test)
         except Exception as e:
             self.log(f"ERROR: Could not get the list of videos from ONC. Details: {e}. "
                      f"Please email {config.SUPPORT_CONTACT} if this persists.")
             return False
-
-        clips = []
-        for f in files:
-            name, size = (f.get("filename"), f.get("fileSize")) if isinstance(f, dict) else (f, None)
-            clip = Clip(name, size, p.clips)
-            if clip.start is None:
-                self.log(f"WARNING: Could not read a timestamp from {name}; skipping it.")
-                continue
-            clips.append(clip)
-        clips.sort(key=lambda c: c.start)
-        clips = clips[-(TEST_CLIPS if test else CLIP_COUNT):]   # the newest clip and the ones before it
         min_clips = TEST_CLIPS if test else MIN_CLIPS
 
         if not clips:
@@ -296,15 +271,7 @@ class Update:
                      "(turn off by removing TEST_MODE from .env).")
         self.log(f"Step 1: Using {len(clips)} clips from {clips[0].local_time()} to {newest.local_time()}.")
 
-        # Clips that are no longer among the newest ones aren't needed any more, and
-        # half-finished downloads (.part) can't be continued, so they go too.
-        wanted = {c.name for c in clips}
-        for path in glob.glob(os.path.join(p.clips, "*")):
-            if os.path.basename(path) not in wanted:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        self.prune_cache(clips)
 
         self.log(f"Step 2: Getting the newest clip ({newest.local_time()}) to show straight away...")
         if self.fetch(token, newest):
@@ -313,17 +280,8 @@ class Update:
         else:
             self.log("WARNING: Could not download the newest clip; carrying on with the rest.")
 
-        missing = [c for c in clips[:-1] if not c.cached()]
-        self.log(f"Step 3: Downloading {len(missing)} more clip(s) "
-                 f"({len(clips) - 1 - len(missing)} already saved from earlier)...")
-        done = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-            for ok in pool.map(lambda c: self.fetch(token, c), missing):
-                done += ok
-                if done and done % 6 == 0 and ok:
-                    self.log(f"   {done} of {len(missing)} downloaded...")
-
-        ready = [c for c in clips if c.cached()]
+        self.log("Step 3: Downloading the clips before it...")
+        ready = self.download_missing(token, clips)
         self.log(f"Step 4: {len(ready)} of {len(clips)} clips downloaded.")
         if len(ready) < min_clips:
             self.log(f"WARNING: Not enough clips downloaded to make the video (at least {min_clips} needed).")
@@ -362,6 +320,59 @@ class Update:
         self.log(f"SUCCESS: {len(ready)} clips ({ready[0].local_time()} to {newest.local_time()}) "
                  "saved and on display within a minute.")
         return True
+
+    # --- Clips (also used by make_usb_video.py) ----------------------------------------
+    def recent_clips(self, token, test=False):
+        """The newest 24 clips ONC has (newest 2 in test mode), oldest first. Raises if
+        ONC can't be reached."""
+        os.makedirs(self.paths.clips, exist_ok=True)
+        # Download folder used by older versions; clips are now kept in work/clips/.
+        shutil.rmtree(os.path.join(config.WORK_DIR, "downloads", self.obs["id"]), ignore_errors=True)
+        from onc import ONC
+        onc = ONC(token, outPath=self.paths.clips)
+        now = datetime.now(timezone.utc)
+        files = onc.getArchivefile({
+            "locationCode": self.obs["locationCode"],
+            "deviceCategoryCode": "VIDEOCAM",
+            "extension": "mp4",
+            "dateFrom": (now - LOOKBACK).strftime(ONC_TIME),
+            "dateTo": now.strftime(ONC_TIME),
+            "returnOptions": "all",
+        }).get("files", [])
+        clips = []
+        for f in files:
+            name, size = (f.get("filename"), f.get("fileSize")) if isinstance(f, dict) else (f, None)
+            clip = Clip(name, size, self.paths.clips)
+            if clip.start is None:
+                self.log(f"WARNING: Could not read a timestamp from {name}; skipping it.")
+                continue
+            clips.append(clip)
+        clips.sort(key=lambda c: c.start)
+        return clips[-(TEST_CLIPS if test else CLIP_COUNT):]   # the newest clip and the ones before it
+
+    def prune_cache(self, clips):
+        """Deletes saved clips that are no longer among `clips`, and half-finished
+        downloads (.part), which can't be continued."""
+        wanted = {c.name for c in clips}
+        for path in glob.glob(os.path.join(self.paths.clips, "*")):
+            if os.path.basename(path) not in wanted:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def download_missing(self, token, clips):
+        """Downloads the clips that aren't saved yet (a few at a time). Returns the
+        clips that are ready, oldest first."""
+        missing = [c for c in clips if not c.cached()]
+        self.log(f"   {len(missing)} to download, {len(clips) - len(missing)} already saved from earlier.")
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+            for ok in pool.map(lambda c: self.fetch(token, c), missing):
+                done += ok
+                if done and done % 6 == 0 and ok:
+                    self.log(f"   {done} of {len(missing)} downloaded...")
+        return [c for c in clips if c.cached()]
 
     def fetch(self, token, clip):
         """Downloads one clip unless it's already saved. Returns True if it's ready.

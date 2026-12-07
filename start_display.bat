@@ -15,48 +15,7 @@ cd /d "%~dp0"
 set "OBS=%~1"
 if "%OBS%"=="" set "OBS=china_creek"
 
-set "VENV_PY=.venv\Scripts\python.exe"
-set "VENV_PYW=.venv\Scripts\pythonw.exe"
+call "%~dp0setup_python.bat" || exit /b 1
 
-if not exist "%VENV_PY%" goto :setup
-fc /b requirements.txt .venv\requirements.installed >nul 2>&1 || goto :setup
-goto :launch
-
-:setup
-echo.
-echo   Setting up the BMSC Display (first run or after an update).
-echo   This can take a few minutes. Please leave this window open...
-echo.
-if exist "%VENV_PY%" goto :install
-set "BASE_PY="
-where py >nul 2>&1 && set "BASE_PY=py -3"
-if not defined BASE_PY (
-    where python >nul 2>&1 && set "BASE_PY=python"
-)
-if not defined BASE_PY goto :nopython
-%BASE_PY% -m venv .venv
-if errorlevel 1 goto :failed
-
-:install
-"%VENV_PY%" -m pip install --disable-pip-version-check -r requirements.txt
-if errorlevel 1 goto :failed
-copy /y requirements.txt .venv\requirements.installed >nul
-
-:launch
-start "" "%VENV_PYW%" "%~dp0launch.py" --observatory "%OBS%"
+start "" ".venv\Scripts\pythonw.exe" "%~dp0launch.py" --observatory "%OBS%"
 exit /b 0
-
-:nopython
-echo   Python 3 is not installed on this computer.
-echo   Install it from https://www.python.org/downloads/ then try again.
-echo.
-pause
-exit /b 1
-
-:failed
-echo.
-echo   Setup did not finish. Please take a photo of this window and
-echo   email it to Ed Mason.
-echo.
-pause
-exit /b 1
