@@ -1,17 +1,21 @@
 """Makes a video file for a TV with no computer attached: copy it to a USB stick and
 play it on a loop with the TV's media player.
 
-    make_usb_folger_pinnacle.bat (Windows) or .command (Mac)
-        ->   usb\\Folger_Pinnacle_2026-12-07_1500.mp4
+    make_usb_folger_pinnacle_windows.bat / make_usb_folger_pinnacle_mac.command
+        ->   analog_view\\usb\\Folger_Pinnacle_2026-12-07_1500.mp4
 
-It uses the newest 24 clips (the same clips the display uses, from the same saved
-clips in work\\clips\\), and burns into the picture what the web page normally draws on
-top of the video: the observatory name with a running clock, the ONC logo and the map
-with its markers. The result is a plain 1920x1080 H.264 MP4 under 4 GB, which TVs' USB
-players can play. The display itself isn't needed and isn't affected.
+It uses the newest 24 clips (the same clips the live view uses, fetched by
+common/onc_clips.py into work\\clips\\), and burns into the picture what the live view's
+web page normally draws on top of the video: the observatory name with a running clock,
+the ONC logo and the map with its markers (taken from live_view/web_display/). The result
+is a plain 1920x1080 H.264 MP4 under 4 GB, which TVs' USB players can play. The live
+view isn't needed and isn't affected.
 
-    .venv\\Scripts\\python.exe make_usb_video.py --observatory folger_pinnacle
-    .venv\\Scripts\\python.exe make_usb_video.py --observatory folger_pinnacle --test   (newest 2 clips only)
+From the BMSCDisplay folder:
+
+    .venv\\Scripts\\python.exe analog_view\\make_usb_video.py --observatory folger_pinnacle
+    ... --observatory folger_pinnacle --test   (newest 2 clips only)
+    (Mac: .venv/bin/python3 analog_view/make_usb_video.py ...)
 
 Each clip is encoded separately and kept in work\\usb\\<id>\\, so making the file again
 later only encodes clips that are new. The file name says when its newest footage was
@@ -28,11 +32,13 @@ import sys
 import time
 from datetime import datetime
 
-import config
-from update_video import CREATE_NO_WINDOW, MIN_CLIPS, NAME_TIME, TEST_CLIPS, Clip, Update
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
+
+import config  # noqa: E402
+from onc_clips import CREATE_NO_WINDOW, MIN_CLIPS, NAME_TIME, TEST_CLIPS, ClipStore  # noqa: E402
 
 WIDTH, HEIGHT = 1920, 1080
-USB_DIR = os.path.join(config.ROOT, "usb")
+USB_DIR = config.USB_DIR
 FAT32_LIMIT = 4 * 1024 ** 3 - 1      # biggest file a FAT32 USB stick can hold
 # The page uses Segoe UI (Windows); a Mac doesn't have it, so Arial is used there.
 if config.IS_WINDOWS:
@@ -51,7 +57,7 @@ VIDEO_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
               "-profile:v", "high", "-level", "4.1", "-r", "30", "-g", "60", "-an",
               "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
 
-# Same look as the web page (web_display/index.html) at 1920x1080
+# Same look as the live view's web page (live_view/web_display/index.html) at 1920x1080
 CARD_FILL = (0, 0, 0, 191)           # rgba(0, 0, 0, 0.75)
 ACCENT = (85, 156, 190, 255)         # #559cbe
 LABEL_FILL = (0, 0, 0, 179)          # rgba(0, 0, 0, 0.7)
@@ -63,7 +69,7 @@ WHITE = (255, 255, 255, 255)
 class UsbVideo:
     def __init__(self, observatory):
         self.obs = observatory
-        self.update = Update(observatory)
+        self.update = ClipStore(observatory)
         self.work = os.path.join(config.WORK_DIR, "usb", observatory["id"])
 
     def log(self, message):
@@ -210,9 +216,7 @@ class UsbVideo:
                 clips = self.update.recent_clips(token, test)
             except Exception as e:
                 self.log(f"WARNING: Could not reach ONC ({e}); using the clips already saved.")
-                clips = [Clip(os.path.basename(p), None, self.update.paths.clips)
-                         for p in glob.glob(os.path.join(self.update.paths.clips, "*.mp4"))]
-                clips = sorted(clips, key=lambda c: c.start)[-(TEST_CLIPS if test else 24):]
+                clips = self.update.saved_clips(test)
             self.update.prune_cache(clips)
             ready = self.update.download_missing(token, clips)
             if len(ready) < (TEST_CLIPS if test else MIN_CLIPS):
@@ -241,10 +245,17 @@ class UsbVideo:
         # Encoded clips are reused while the overlay and settings stay the same.
         with open(overlay, "rb") as f:
             version = hashlib.sha1(f.read() + " ".join(VIDEO_ARGS).encode() + CLOCK_FORMAT.encode()).hexdigest()[:10]
+        # Tidy up: encoded clips made with an older overlay or settings, and (on a full
+        # run) clips that are no longer among the newest. A test run leaves the full
+        # run's clips alone.
         encoded_names = {f"{c.start:%Y%m%dT%H%M%S}_{version}.mp4" for c in ready}
         for path in glob.glob(os.path.join(self.work, "*.mp4")):
-            if os.path.basename(path) not in encoded_names:
-                os.remove(path)
+            name = os.path.basename(path)
+            if name in encoded_names:
+                continue
+            if test and name.endswith(f"_{version}.mp4"):
+                continue
+            os.remove(path)
 
         self.log(f"Step 2: Adding the name, clock, logo and map to {len(ready)} clips "
                  "(this is the slow part)...")
@@ -283,8 +294,11 @@ class UsbVideo:
             return None
         os.replace(output + ".part.mp4", output)
 
-        # Only the newest file per observatory is kept in usb\.
+        # Only the newest file per observatory is kept in usb\ (a test file only
+        # replaces an older test file, never the real one).
         for old in glob.glob(os.path.join(USB_DIR, f"{prefix}_*.mp4")):
+            if old.endswith("_TEST.mp4") != test:
+                continue
             if os.path.abspath(old) != os.path.abspath(output):
                 try:
                     os.remove(old)
@@ -307,7 +321,7 @@ def ffmpeg_path(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--observatory", required=True, help="id from web_display/observatories.json")
+    parser.add_argument("--observatory", required=True, help="id from live_view/web_display/observatories.json")
     parser.add_argument("--test", action="store_true", help=f"use only the newest {TEST_CLIPS} clips")
     parser.add_argument("--no-open", action="store_true", help="don't open the folder at the end")
     args = parser.parse_args()
@@ -316,7 +330,7 @@ def main():
     try:
         observatory = config.get_observatory(args.observatory)
     except KeyError:
-        print(f"Unknown observatory '{args.observatory}'. Check web_display/observatories.json.")
+        print(f"Unknown observatory '{args.observatory}'. Check live_view/web_display/observatories.json.")
         return 1
     usb = UsbVideo(observatory)
     try:

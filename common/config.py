@@ -20,15 +20,23 @@ IS_MAC = sys.platform == "darwin"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 # --- Folder layout -----------------------------------------------------------
-ROOT = os.path.dirname(os.path.abspath(__file__))
+# BMSCDisplay/
+#   common/        this file and the shared clip code
+#   live_view/     the browser displays (launch.py, update_video.py, web_display/)
+#   analog_view/   the USB video maker (make_usb_video.py, usb/)
+#   .env, .venv/, work/, logs/   settings and runtime files, shared by both
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIVE_DIR = os.path.join(ROOT, "live_view")
+ANALOG_DIR = os.path.join(ROOT, "analog_view")
 
 ENV_FILE = os.path.join(ROOT, ".env")
 ENV_EXAMPLE_FILE = os.path.join(ROOT, ".env.example")
 
 # Everything under web_display/ is served to the browser. Nothing secret goes here.
-WEB_ROOT = os.path.join(ROOT, "web_display")
+WEB_ROOT = os.path.join(LIVE_DIR, "web_display")
 OBSERVATORIES_FILE = os.path.join(WEB_ROOT, "observatories.json")
 MEDIA_DIR = os.path.join(WEB_ROOT, "media")            # generated videos (not in git)
+USB_DIR = os.path.join(ANALOG_DIR, "usb")               # USB videos (not in git)
 
 # Scratch space: raw ONC downloads, lock and state files, Chrome profile (not in git).
 WORK_DIR = os.path.join(ROOT, "work")
@@ -108,7 +116,7 @@ def get_port():
 
 
 # --- Observatories ---------------------------------------------------------------
-# The list lives in web_display/observatories.json so the web page can read it too.
+# The list lives in live_view/web_display/observatories.json so the web page can read it too.
 def load_observatories():
     """Returns (default_id, {id: observatory}) from observatories.json."""
     with open(OBSERVATORIES_FILE, encoding="utf-8") as f:

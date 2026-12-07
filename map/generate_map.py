@@ -1,11 +1,11 @@
 """Generates the map shown in the top-left of the display.
 
-Writes two files used by web_display/index.html:
-    web_display/map.png    shaded-relief map of Barkley Sound and Alberni Inlet,
+Writes two files used by live_view/web_display/index.html (and the USB video):
+    live_view/web_display/map.png    shaded-relief map of Barkley Sound and Alberni Inlet,
                            with a Vancouver Island locator inset
-    web_display/map.json   where to put the BMSC and observatory markers
+    live_view/web_display/map.json   where to put the BMSC and observatory markers
 
-The observatories come from web_display/observatories.json; the page shows BMSC plus
+The observatories come from live_view/web_display/observatories.json; the page shows BMSC plus
 the observatory being displayed. Markers and their labels are drawn by the web page
 (so they stay sharp and the BMSC dot can pulse); everything else is in the image.
 
@@ -36,9 +36,9 @@ import cartopy.feature as cfeature  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 GEBCO_FILE = os.path.join(HERE, "gebco_vancouver_island.nc")
-OUT_PNG = os.path.join(ROOT, "web_display", "map.png")
-OUT_JSON = os.path.join(ROOT, "web_display", "map.json")
-OBSERVATORIES_JSON = os.path.join(ROOT, "web_display", "observatories.json")
+OUT_PNG = os.path.join(ROOT, "live_view", "web_display", "map.png")
+OUT_JSON = os.path.join(ROOT, "live_view", "web_display", "map.json")
+OBSERVATORIES_JSON = os.path.join(ROOT, "live_view", "web_display", "observatories.json")
 
 WIDTH_PX = 720          # image width; the page shows it at about half this size
 UPSAMPLE = 6            # smooths the ~450 m GEBCO grid for display

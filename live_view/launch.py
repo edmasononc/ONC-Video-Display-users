@@ -1,8 +1,9 @@
 """Starts one observatory's display with no console window. Works on Windows and macOS.
 
-The start shortcuts run this: start_china_creek.bat / start_folger_pinnacle.bat on
-Windows (with pythonw.exe), start_china_creek.command / start_folger_pinnacle.command
-on a Mac. For that observatory it:
+The start shortcuts run this: start_china_creek_windows.bat /
+start_folger_pinnacle_windows.bat on Windows (with pythonw.exe),
+start_china_creek_mac.command / start_folger_pinnacle_mac.command on a Mac. For that
+observatory it:
   1. makes sure your ONC token is in .env (asks for it if it isn't),
   2. starts its own small web server that only this computer can reach
      (DISPLAY_PORT for the first observatory, DISPLAY_PORT + 1 for the second, ...),
@@ -25,7 +26,7 @@ so staff only ever need the start shortcut and the window's close button.
     launch.py --stop --observatory folger_pinnacle   stop just one
     launch.py --headless ...                         server and updater only, no browser or pop-ups (testing)
 
-Observatories are listed in web_display/observatories.json.
+Observatories are listed in live_view/web_display/observatories.json.
 """
 import argparse
 import ctypes
@@ -49,6 +50,9 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")
 
 from RangeHTTPServer import RangeRequestHandler  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "common"))
 
 import config  # noqa: E402
 from config import log_message  # noqa: E402
@@ -455,7 +459,7 @@ def start_updater(obs):
     os.makedirs(config.LOG_DIR, exist_ok=True)
     with open(os.path.join(config.LOG_DIR, "update_output.txt"), "a", encoding="utf-8") as out:
         subprocess.Popen(
-            [python, os.path.join(config.ROOT, "update_video.py"), "--observatory", obs["id"]],
+            [python, os.path.join(HERE, "update_video.py"), "--observatory", obs["id"]],
             cwd=config.ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW, start_new_session=not config.IS_WINDOWS,
         )
@@ -558,7 +562,7 @@ def stop(observatories, quiet, include_old=False):
 def main():
     parser = argparse.ArgumentParser(description="Start or stop a BMSC observatory display.")
     parser.add_argument("--observatory",
-                        help="id from web_display/observatories.json (default: the default one; "
+                        help="id from live_view/web_display/observatories.json (default: the default one; "
                              "with --stop: stop only this one)")
     parser.add_argument("--stop", action="store_true", help="stop displays")
     parser.add_argument("--headless", action="store_true",
@@ -578,7 +582,7 @@ def main():
             log_message(f"ERROR: Unknown observatory '{args.observatory}'.")
             if not args.headless:
                 show_message(f"Unknown observatory '{args.observatory}'.\n\n"
-                             "Check web_display/observatories.json.", error=True)
+                             "Check live_view/web_display/observatories.json.", error=True)
             return 1
         if args.stop:
             return stop([obs], quiet=args.headless)

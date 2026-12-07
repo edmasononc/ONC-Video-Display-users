@@ -2,19 +2,21 @@
 # (.env.example is the safe template that is committed.)
 .env
 
-# Python environment created by start_display.bat
+# Python environment created by setup_python_windows.bat / setup_python_mac.sh
 .venv/
 
-# Created while the display runs
-logs/
-work/
-web_display/media/
-# Log location used by older versions
-web_display/00_diagnosticLog.txt
+# Created while running (shared by the live and analog views)
+/logs/
+/work/
+
+# Live view: the videos the displays play
+/live_view/web_display/media/
+
+# Analog view: the USB videos
+/analog_view/usb/
 
 # Local-only documentation and assets
 /Documentation/
-
 
 # Python
 __pycache__/
@@ -27,10 +29,8 @@ build/
 .vscode/
 *.code-workspace
 
-# Windows
+# Windows / Mac
 Thumbs.db
 desktop.ini
 *.lnk
-
-# USB videos made by make_usb_*.bat
-usb/
+.DS_Store

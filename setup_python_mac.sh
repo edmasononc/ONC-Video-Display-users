@@ -1,8 +1,8 @@
 #!/bin/bash
 # ===================================================================
 #  Mac: makes sure this folder's Python environment (.venv) is set up
-#  and has the packages in requirements.txt. Used by the .command
-#  files (the Mac twin of setup_python.bat). The first time (and after
+#  and has the packages in requirements.txt. Used by the live_view and
+#  analog_view .command files (the Mac twin of setup_python_windows.bat). The first time (and after
 #  a software update) it installs what's needed, which takes a few
 #  minutes. Exits with 1 if it couldn't.
 # ===================================================================

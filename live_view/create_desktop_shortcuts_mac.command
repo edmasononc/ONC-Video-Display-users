@@ -4,12 +4,11 @@
 #  on this Mac's Desktop. Run it once after copying or moving the
 #  BMSCDisplay folder (the shortcuts point at where the folder is now).
 # ===================================================================
-cd "$(dirname "$0")" || exit 1
-HERE="$(pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
 for name in start_china_creek start_folger_pinnacle stop_display; do
     target="$HOME/Desktop/$name.command"
-    printf '#!/bin/bash\nexec "%s/%s.command"\n' "$HERE" "$name" > "$target"
+    printf '#!/bin/bash\nexec "%s/%s_mac.command"\n' "$HERE" "$name" > "$target"
     chmod +x "$target"
     echo "  Created: $target"
 done

@@ -1,8 +1,8 @@
 @echo off
 :: ===================================================================
 ::  Makes sure this folder's Python environment (.venv) is set up and
-::  has the packages in requirements.txt. Used by start_display.bat and
-::  make_usb_folger_pinnacle.bat. The first time (and after a software
+::  has the packages in requirements.txt. Used by the live_view and
+::  analog_view .bat files. The first time (and after a software
 ::  update) it installs what's needed, which takes a few minutes.
 ::  Exits with 1 if it couldn't.
 :: ===================================================================

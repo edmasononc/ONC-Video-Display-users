@@ -3,7 +3,7 @@
 launch.py runs this every time a start shortcut is clicked. The saved video's file name
 says when its newest footage was recorded (local time), e.g.
 
-    web_display/media/china_creek/video_2026-12-05_1400.mp4
+    live_view/web_display/media/china_creek/video_2026-12-05_1400.mp4
 
 and the rule is:
   * the newest saved video is from today      -> show it; nothing is downloaded
@@ -16,83 +16,46 @@ and the rule is:
   * a new video can't be made (no internet, ONC has nothing newer, too few clips,
     stitching fails)                          -> show the last saved video again
 
-Downloaded clips are kept in work/clips/<id>/ and reused, so making a video again soon
-after only downloads the clips that are new. Clips are written to disk as they download
-(a few at a time), and each is kept as soon as it's complete: if the display is closed
-part-way, the next start only downloads the clips that hadn't finished.
+The clips themselves are fetched by common/onc_clips.py (kept in work/clips/<id>/ and
+reused, so making a video again soon after only downloads the clips that are new).
 
-It can also be run on its own:
+It can also be run on its own, from the BMSCDisplay folder:
 
-    .venv\\Scripts\\python.exe update_video.py --observatory china_creek          (Mac: .venv/bin/python3 ...)
-    .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --force   (make a new one even if today's exists)
-    .venv\\Scripts\\python.exe update_video.py --observatory folger_pinnacle --test    (quick test: newest 2 clips only)
+    .venv\\Scripts\\python.exe live_view\\update_video.py --observatory china_creek     (Mac: .venv/bin/python3 live_view/update_video.py ...)
+    ... --observatory folger_pinnacle --force   (make a new one even if today's exists)
+    ... --observatory folger_pinnacle --test    (quick test: newest 2 clips only)
 
-Observatories are listed in web_display/observatories.json; without --observatory the
-default one is used. Each has its own folder (web_display/media/<id>/), so two can run
-at the same time.
+Observatories are listed in live_view/web_display/observatories.json; without
+--observatory the default one is used. Each has its own folder
+(live_view/web_display/media/<id>/), so two can run at the same time.
 
 The ONC API token is read from the .env file (see .env.example). TEST_MODE=yes in .env
 turns on test mode for every run, including ones started by the desktop shortcuts.
 Test videos are saved as test_<date>_<time>.mp4 and never count as the day's video.
 """
 import argparse
-import concurrent.futures
 import glob
 import os
 import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
-import requests
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
 
-import config
+import config  # noqa: E402
+from onc_clips import CREATE_NO_WINDOW, MIN_CLIPS, NAME_TIME, TEST_CLIPS, ClipStore  # noqa: E402
 
-CLIP_COUNT = 24           # the newest clip plus the 23 before it
-LOOKBACK = timedelta(hours=30)  # how far back to ask ONC for clips (a little over a day, for gaps)
-MIN_CLIPS = 12            # fewer clips than this and a new video isn't made
-TEST_CLIPS = 2            # test mode uses only the newest clips
 CLIP_SECONDS = 300        # each ONC archive clip is about 5 minutes long
-DOWNLOAD_URL = "https://data.oceannetworks.ca/api/archivefile/download"
-# Clips downloaded at the same time. The total time is set by the internet connection
-# (measured: 1, 4 or 12 at once all ran at the same speed), so a few is enough, and
-# fewer at once means each clip finishes, and is kept, sooner.
-DOWNLOAD_WORKERS = 4
-DOWNLOAD_CHUNK = 1 << 20       # write to disk every 1 MB
-CREATE_NO_WINDOW = config.NO_WINDOW   # no console window for FFmpeg on Windows
-ONC_TIME = "%Y-%m-%dT%H:%M:%S.000Z"
-NAME_TIME = "%Y-%m-%d_%H%M"     # local time of the newest clip, used in file names
-CLIP_TIME_RE = re.compile(r"(\d{8}T\d{6})")
 SAVED_RE = re.compile(r"^(video|test)_(\d{4}-\d{2}-\d{2}_\d{4})\.mp4$")
 
-# Files in web_display/media/<id>/:
+# Files in live_view/web_display/media/<id>/:
 #   video_<date>_<time>.mp4/.vtt   saved videos of 24 stitched clips
 #   test_<date>_<time>.mp4/.vtt    test mode
 #   clip_<date>_<time>.mp4/.vtt    the newest clip on its own, shown while a video is made
 #   playlist.txt                   which of them the page plays
 MEDIA_PATTERNS = ("video_*", "test_*", "clip_*", "day_*", "timestamps_*")
-
-
-class Clip:
-    def __init__(self, filename, size, folder):
-        self.name = filename
-        self.size = size
-        self.path = os.path.join(folder, filename)
-        self.start = clip_start_time(filename)
-
-    def cached(self):
-        """Already downloaded completely (a half-finished download has the wrong size)."""
-        try:
-            return os.path.getsize(self.path) == self.size if self.size else os.path.exists(self.path)
-        except OSError:
-            return False
-
-    def local(self):
-        return self.start.astimezone(config.LOCAL_TZ)
-
-    def local_time(self):
-        return self.local().strftime("%b %d, %I:%M %p")
 
 
 class Saved:
@@ -108,48 +71,8 @@ class Saved:
         return f"{self.video} (newest footage {self.time:%b %d, %I:%M %p})"
 
 
-class Update:
+class Update(ClipStore):
     """One run for one observatory."""
-
-    def __init__(self, observatory):
-        self.obs = observatory
-        self.paths = config.observatory_paths(observatory["id"])
-
-    def log(self, message):
-        config.log_message(f"[{self.obs['mapLabel']}] {message}")
-
-    # --- Run only one at a time per observatory -----------------------------------
-    def acquire_lock(self):
-        """Creates the lock file. Returns False if another run is still going."""
-        lock = self.paths.lock
-        os.makedirs(os.path.dirname(lock), exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                try:
-                    with open(lock) as f:
-                        owner = int(f.read().strip() or 0)
-                except (OSError, ValueError):
-                    owner = 0
-                if config.pid_alive(owner):
-                    return False
-                # Left behind by a run that was stopped part-way: take it over.
-                try:
-                    os.remove(lock)
-                except OSError:
-                    return False
-                continue
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            return True
-        return False
-
-    def release_lock(self):
-        try:
-            os.remove(self.paths.lock)
-        except OSError:
-            pass
 
     # --- Saved videos and the playlist ------------------------------------------------
     def latest_saved(self, kind):
@@ -321,86 +244,6 @@ class Update:
                  "saved and on display within a minute.")
         return True
 
-    # --- Clips (also used by make_usb_video.py) ----------------------------------------
-    def recent_clips(self, token, test=False):
-        """The newest 24 clips ONC has (newest 2 in test mode), oldest first. Raises if
-        ONC can't be reached."""
-        os.makedirs(self.paths.clips, exist_ok=True)
-        # Download folder used by older versions; clips are now kept in work/clips/.
-        shutil.rmtree(os.path.join(config.WORK_DIR, "downloads", self.obs["id"]), ignore_errors=True)
-        from onc import ONC
-        onc = ONC(token, outPath=self.paths.clips)
-        now = datetime.now(timezone.utc)
-        files = onc.getArchivefile({
-            "locationCode": self.obs["locationCode"],
-            "deviceCategoryCode": "VIDEOCAM",
-            "extension": "mp4",
-            "dateFrom": (now - LOOKBACK).strftime(ONC_TIME),
-            "dateTo": now.strftime(ONC_TIME),
-            "returnOptions": "all",
-        }).get("files", [])
-        clips = []
-        for f in files:
-            name, size = (f.get("filename"), f.get("fileSize")) if isinstance(f, dict) else (f, None)
-            clip = Clip(name, size, self.paths.clips)
-            if clip.start is None:
-                self.log(f"WARNING: Could not read a timestamp from {name}; skipping it.")
-                continue
-            clips.append(clip)
-        clips.sort(key=lambda c: c.start)
-        return clips[-(TEST_CLIPS if test else CLIP_COUNT):]   # the newest clip and the ones before it
-
-    def prune_cache(self, clips):
-        """Deletes saved clips that are no longer among `clips`, and half-finished
-        downloads (.part), which can't be continued."""
-        wanted = {c.name for c in clips}
-        for path in glob.glob(os.path.join(self.paths.clips, "*")):
-            if os.path.basename(path) not in wanted:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-
-    def download_missing(self, token, clips):
-        """Downloads the clips that aren't saved yet (a few at a time). Returns the
-        clips that are ready, oldest first."""
-        missing = [c for c in clips if not c.cached()]
-        self.log(f"   {len(missing)} to download, {len(clips) - len(missing)} already saved from earlier.")
-        done = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-            for ok in pool.map(lambda c: self.fetch(token, c), missing):
-                done += ok
-                if done and done % 6 == 0 and ok:
-                    self.log(f"   {done} of {len(missing)} downloaded...")
-        return [c for c in clips if c.cached()]
-
-    def fetch(self, token, clip):
-        """Downloads one clip unless it's already saved. Returns True if it's ready.
-
-        The clip is written to disk as it arrives (so memory use stays small), into a
-        .part file that only gets the clip's real name once it's complete and the right
-        size. A clip that was cut off part-way is never mistaken for a finished one."""
-        if clip.cached():
-            return True
-        part = clip.path + ".part"
-        try:
-            with requests.get(DOWNLOAD_URL, params={"token": token, "filename": clip.name},
-                              stream=True, timeout=60) as response:
-                response.raise_for_status()
-                with open(part, "wb") as f:
-                    for chunk in response.iter_content(DOWNLOAD_CHUNK):
-                        f.write(chunk)
-            if clip.size and os.path.getsize(part) != clip.size:
-                raise IOError(f"incomplete download of {clip.name}")
-            os.replace(part, clip.path)
-        except Exception as e:
-            self.log(f"WARNING: Could not download {clip.name}: {e}")
-            try:
-                os.remove(part)
-            except OSError:
-                pass
-        return clip.cached()
-
 
 # --- Helpers ----------------------------------------------------------------------
 def read_playlist_names(path):
@@ -409,14 +252,6 @@ def read_playlist_names(path):
             return [n for n in f.read().strip().split(",") if n]
     except OSError:
         return []
-
-
-def clip_start_time(filename):
-    """UTC start time from an ONC clip name such as CAMERA_20261120T000000.000Z.mp4."""
-    match = CLIP_TIME_RE.search(os.path.basename(filename or ""))
-    if not match:
-        return None
-    return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
 
 
 def format_vtt_time(seconds):
@@ -447,7 +282,8 @@ def write_text_atomic(path, text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--observatory", help="id from web_display/observatories.json (default: the default one)")
+    parser.add_argument("--observatory",
+                        help="id from live_view/web_display/observatories.json (default: the default one)")
     parser.add_argument("--force", action="store_true",
                         help="make a new video even if today's is already saved")
     parser.add_argument("--test", action="store_true",
@@ -459,7 +295,7 @@ def main():
         observatory = config.get_observatory(args.observatory)
     except KeyError:
         config.log_message(f"ERROR: Unknown observatory '{args.observatory}'. "
-                           "Check web_display/observatories.json.")
+                           "Check live_view/web_display/observatories.json.")
         return 1
 
     update = Update(observatory)
