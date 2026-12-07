@@ -32,12 +32,53 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 
 ---
 
-## First-time setup (once per computer)
+## Setting up a new computer (once)
 
-1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/) (tested on 3.13) and **Google Chrome**. Microsoft Edge is used if Chrome isn't installed.
-2. Put this folder anywhere, e.g. `Documents\BMSCDisplay`.
-3. Double-click **`create_desktop_shortcuts.bat`**. This adds **start_china_creek**, **start_folger_pinnacle** and **stop_display** to the desktop.
-4. Double-click either start shortcut. The first run installs what it needs into a `.venv` folder (a few minutes), then asks for your ONC token as described above.
+### 1. Install
+
+| Install | From | Notes |
+|---|---|---|
+| **Python 3.10 or newer** | [python.org/downloads](https://www.python.org/downloads/) | Tested on 3.13. Use the python.org installer, not the Microsoft Store version: the start files look for the `py` launcher it installs. Ticking "Add python.exe to PATH" doesn't hurt |
+| **Git for Windows** | [git-scm.com](https://git-scm.com/download/win) | Includes Git Bash. Used to download this project and update it later |
+| **Google Chrome** (optional) | [google.com/chrome](https://www.google.com/chrome/) | Microsoft Edge (built into Windows 11) is used if Chrome isn't installed |
+
+Nothing else needs installing by hand:
+- **The Python packages** (`onc`, `imageio-ffmpeg`, `rangehttpserver`, `tzdata`) are installed automatically into a `.venv` folder on the first start. That needs internet access to pypi.org.
+- **FFmpeg** comes inside `imageio-ffmpeg`.
+- **The mapping packages** (`requirements-map.txt`) are only needed to regenerate the map, which is already in the folder.
+
+### 2. Get the project
+
+In Git Bash (or PowerShell), from the folder it should live in, e.g. `Documents`:
+
+```
+git clone https://github.com/edmasononc/ONC-Video-Display-users.git BMSCDisplay
+```
+
+If the repository is private, Git asks you to sign in to GitHub. The display computer doesn't need GitHub access after that, unless it will pull updates.
+
+If you copy the folder from another computer instead, leave out `.venv\`, `work\`, `web_display\media\` and `logs\` (`.venv` in particular only works on the computer that made it). If it arrives as a downloaded zip, right-click the zip → **Properties** → **Unblock** before extracting, or Windows may block the `.bat` files.
+
+### 3. First start and the ONC token
+
+1. In File Explorer, double-click **`start_china_creek.bat`** in the BMSCDisplay folder.
+2. The first time, a window installs the Python packages (a few minutes). Leave it open.
+3. Notepad then opens the new `.env` file. Replace `paste-your-onc-token-here` on the `ONC_TOKEN=` line with **their** ONC token (from their account at [data.oceannetworks.ca](https://data.oceannetworks.ca): **Profile → Web Services API**), save (Ctrl+S) and close Notepad.
+4. The display opens and starts making its first video (China Creek's first one is ~9 GB and can take up to an hour).
+
+You can also make `.env` before the first start: copy `.env.example` to `.env` in the same folder and edit the `ONC_TOKEN=` line. The file must be named exactly `.env` (with Windows hiding file extensions, it's easy to end up with `.env.txt`; copying `.env.example` avoids that).
+
+### 4. Desktop shortcuts
+
+Double-click **`create_desktop_shortcuts.bat`**. It adds **start_china_creek**, **start_folger_pinnacle** and **stop_display** to the desktop.
+
+### 5. Check the computer
+
+- **Screens:** with two screens, China Creek opens on screen 1 (the main screen) and Folger Pinnacle on screen 2. If they're the wrong way round, swap the `screen` numbers in `web_display\observatories.json`.
+- **Sleep:** set Windows not to put the computer to sleep while the display runs (the screen turning off is fine).
+- **Disk space:** keep about 30 GB free. China Creek alone holds ~9 GB of clips plus a ~9 GB saved video.
+- **Clock and time zone:** both must be right; "is the saved video from today" uses them.
+- **Ports:** the displays use ports 8000 (China Creek) and 8001 (Folger Pinnacle). Only if another program already uses them, set a different `DISPLAY_PORT` in `.env`.
 
 ---
 
