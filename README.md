@@ -55,7 +55,7 @@ ONC_TOKEN=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
 
 That's all staff need: **start shortcut to turn on, close the window to turn off.** (`stop_display` on the desktop stops everything at once, but is never needed day to day.)
 
-When a new video is being made, the newest clip is usually on screen within a minute or two. Folger Pinnacle's full 24 clips follow a minute or two later; China Creek's clips are much larger (~10 GB for 24) and can take up to an hour the first time. Clips are saved between runs, so making a video again soon after only downloads the clips that are new. Closing the window part-way through is fine: the next start carries on from the clips already saved.
+When a new video is being made, the newest clip is usually on screen within a minute or two. Folger Pinnacle's full 24 clips (~0.7 GB) follow a few minutes later; China Creek's clips are much larger (~9 GB for 24) and can take up to an hour, depending on the internet connection. Clips download four at a time and each is saved as soon as it finishes, so closing the window part-way through is fine: the next start only downloads the clips that hadn't finished. Clips are also kept between runs, so making a video again soon after only downloads the clips that are new.
 
 The screen each observatory opens on is the `screen` number in `web_display/observatories.json`.
 

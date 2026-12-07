@@ -84,8 +84,12 @@ class DisplayRequestHandler(RangeRequestHandler):
         super().do_GET()
 
     def end_headers(self):
-        if self.path.split("?")[0].endswith("playlist.txt"):
+        path = self.path.split("?")[0]
+        if path.endswith("playlist.txt"):
             self.send_header("Cache-Control", "no-store")
+        elif path.endswith(("/", ".html", ".json", ".js", ".css", ".png")):
+            # Check with the server every time, so an updated page or map is used at once.
+            self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
     def log_message(self, format, *args):
@@ -258,7 +262,9 @@ def open_browser(port, obs):
         log_message("WARNING: Chrome/Edge not found; opening the default browser instead.")
         os.startfile(url)
         return None
-    x, y = screen_position(int(obs.get("screen", 1)))
+    wanted = int(obs.get("screen", 1))
+    connected = len(screen_origins())
+    x, y = screen_position(wanted)
     process = subprocess.Popen([
         browser,
         f"--user-data-dir={config.observatory_paths(obs['id']).browser_profile}",
@@ -273,8 +279,12 @@ def open_browser(port, obs):
         "--noerrdialogs",
         url,
     ])
-    log_message(f"[{obs['mapLabel']}] Opened in {os.path.basename(browser)} on screen "
-                f"{obs.get('screen', 1)} ({len(screen_origins())} screen(s) connected).")
+    if 1 <= wanted <= connected:
+        where = f"on screen {wanted}"
+    else:
+        where = (f"on the main screen (it's set to screen {wanted}, but only "
+                 f"{connected} screen{'s are' if connected != 1 else ' is'} connected)")
+    log_message(f"[{obs['mapLabel']}] Opened in {os.path.basename(browser)} {where}.")
     return process.pid
 
 

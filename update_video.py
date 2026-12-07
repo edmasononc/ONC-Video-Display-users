@@ -17,7 +17,9 @@ and the rule is:
     stitching fails)                          -> show the last saved video again
 
 Downloaded clips are kept in work/clips/<id>/ and reused, so making a video again soon
-after only downloads the clips that are new.
+after only downloads the clips that are new. Clips are written to disk as they download
+(a few at a time), and each is kept as soon as it's complete: if the display is closed
+part-way, the next start only downloads the clips that hadn't finished.
 
 It can also be run on its own:
 
@@ -43,6 +45,8 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
+import requests
+
 import config
 
 CLIP_COUNT = 24           # the newest clip plus the 23 before it
@@ -50,7 +54,12 @@ LOOKBACK = timedelta(hours=30)  # how far back to ask ONC for clips (a little ov
 MIN_CLIPS = 12            # fewer clips than this and a new video isn't made
 TEST_CLIPS = 2            # test mode uses only the newest clips
 CLIP_SECONDS = 300        # each ONC archive clip is about 5 minutes long
-DOWNLOAD_WORKERS = 12
+DOWNLOAD_URL = "https://data.oceannetworks.ca/api/archivefile/download"
+# Clips downloaded at the same time. The total time is set by the internet connection
+# (measured: 1, 4 or 12 at once all ran at the same speed), so a few is enough, and
+# fewer at once means each clip finishes, and is kept, sooner.
+DOWNLOAD_WORKERS = 4
+DOWNLOAD_CHUNK = 1 << 20       # write to disk every 1 MB
 CREATE_NO_WINDOW = 0x08000000
 ONC_TIME = "%Y-%m-%dT%H:%M:%S.000Z"
 NAME_TIME = "%Y-%m-%d_%H%M"     # local time of the newest clip, used in file names
@@ -75,7 +84,7 @@ class Clip:
     def cached(self):
         """Already downloaded completely (a half-finished download has the wrong size)."""
         try:
-            return self.size is None or os.path.getsize(self.path) == self.size
+            return os.path.getsize(self.path) == self.size if self.size else os.path.exists(self.path)
         except OSError:
             return False
 
@@ -203,12 +212,14 @@ class Update:
             self.show(saved.video, saved.vtt)
             return 0
 
-        if saved:
-            self.log(f"The saved video is from {saved.time:%b %d}, not today: making a new one.")
-        else:
+        if not saved:
             self.log("No saved video yet: making one.")
+        elif force:
+            self.log("Making a new video (--force).")
+        else:
+            self.log(f"The saved video is from {saved.time:%b %d}, not today: making a new one.")
         try:
-            made = self.make_video(kind, test, saved)
+            made = self.make_video(kind, test, saved, force)
         except Exception as e:
             self.log(f"ERROR: Making the new video failed. Details: {e}.")
             made = False
@@ -222,7 +233,7 @@ class Update:
                          "whatever it is showing.")
         return 0
 
-    def make_video(self, kind, test, saved):
+    def make_video(self, kind, test, saved, force=False):
         """Makes and shows a new saved video. Returns False if that isn't possible."""
         p = self.paths
         token = config.get_token()
@@ -270,7 +281,7 @@ class Update:
             return False
         newest = clips[-1]
         video = f"{kind}_{newest.local():{NAME_TIME}}.mp4"
-        if saved and saved.video == video:
+        if saved and saved.video == video and not force:
             self.log(f"ONC has nothing newer than the saved video (newest clip {newest.local_time()}).")
             return False
         if len(clips) < min_clips:
@@ -285,7 +296,8 @@ class Update:
                      "(turn off by removing TEST_MODE from .env).")
         self.log(f"Step 1: Using {len(clips)} clips from {clips[0].local_time()} to {newest.local_time()}.")
 
-        # Clips that are no longer among the newest ones aren't needed any more.
+        # Clips that are no longer among the newest ones aren't needed any more, and
+        # half-finished downloads (.part) can't be continued, so they go too.
         wanted = {c.name for c in clips}
         for path in glob.glob(os.path.join(p.clips, "*")):
             if os.path.basename(path) not in wanted:
@@ -295,7 +307,7 @@ class Update:
                     pass
 
         self.log(f"Step 2: Getting the newest clip ({newest.local_time()}) to show straight away...")
-        if self.fetch(onc, newest):
+        if self.fetch(token, newest):
             self.show_newest_clip(newest)
             self.log("Showing the newest 5-minute clip on a loop while the rest download.")
         else:
@@ -304,8 +316,12 @@ class Update:
         missing = [c for c in clips[:-1] if not c.cached()]
         self.log(f"Step 3: Downloading {len(missing)} more clip(s) "
                  f"({len(clips) - 1 - len(missing)} already saved from earlier)...")
+        done = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-            list(pool.map(lambda c: self.fetch(onc, c), missing))
+            for ok in pool.map(lambda c: self.fetch(token, c), missing):
+                done += ok
+                if done and done % 6 == 0 and ok:
+                    self.log(f"   {done} of {len(missing)} downloaded...")
 
         ready = [c for c in clips if c.cached()]
         self.log(f"Step 4: {len(ready)} of {len(clips)} clips downloaded.")
@@ -347,14 +363,31 @@ class Update:
                  "saved and on display within a minute.")
         return True
 
-    def fetch(self, onc, clip):
-        """Downloads one clip unless it's already saved. Returns True if it's ready."""
+    def fetch(self, token, clip):
+        """Downloads one clip unless it's already saved. Returns True if it's ready.
+
+        The clip is written to disk as it arrives (so memory use stays small), into a
+        .part file that only gets the clip's real name once it's complete and the right
+        size. A clip that was cut off part-way is never mistaken for a finished one."""
         if clip.cached():
             return True
+        part = clip.path + ".part"
         try:
-            onc.downloadArchivefile(clip.name, overwrite=True)
-        except Exception:
-            pass  # missing clips are caught by the count check
+            with requests.get(DOWNLOAD_URL, params={"token": token, "filename": clip.name},
+                              stream=True, timeout=60) as response:
+                response.raise_for_status()
+                with open(part, "wb") as f:
+                    for chunk in response.iter_content(DOWNLOAD_CHUNK):
+                        f.write(chunk)
+            if clip.size and os.path.getsize(part) != clip.size:
+                raise IOError(f"incomplete download of {clip.name}")
+            os.replace(part, clip.path)
+        except Exception as e:
+            self.log(f"WARNING: Could not download {clip.name}: {e}")
+            try:
+                os.remove(part)
+            except OSError:
+                pass
         return clip.cached()
 
 

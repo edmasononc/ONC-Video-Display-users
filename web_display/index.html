@@ -290,10 +290,24 @@
             // Catch playback errors (like the browser blocking autoplay)
             video.play().catch(err => {
                 console.log("Playback failed: ", err);
-                clockElement.innerText = "⚠️ ERROR: Video playback failed. Wiggle mouse and click screen.";
+                // AbortError only means this play request was cut short by the video ending
+                // or a newer video loading (common while the 1-second placeholder loops).
+                // Playback carries on by itself, so it isn't an error worth showing.
+                if (err.name === 'AbortError') return;
+                clockElement.innerText = PLAYBACK_ERROR;
                 clockElement.style.color = "#ff6b6b";
             });
         }
+
+        const PLAYBACK_ERROR = "⚠️ ERROR: Video playback failed. Wiggle mouse and click screen.";
+
+        // Once video is actually playing again, take the playback error message down.
+        video.addEventListener('playing', function() {
+            if (clockElement.innerText === PLAYBACK_ERROR) {
+                clockElement.innerText = "Loading data...";
+                clockElement.style.color = "#E0E0E0";
+            }
+        });
 
         // Run this check exactly when the video finishes
         video.addEventListener('ended', loadLatestVideo);
